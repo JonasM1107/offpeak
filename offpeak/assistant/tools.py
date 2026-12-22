@@ -33,6 +33,11 @@ class ToolError(ValueError):
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
+def _own(hours: dict) -> list[float]:
+    """Own power a run can use, with what the battery can spare (offpeak.cockpit.own_power)."""
+    return hours.get("own", hours["surplus"])
+
+
 def known_days(ctx: Context) -> list[dict]:
     """The days of the horizon with their date, first hour index and end index."""
     out = []
@@ -122,7 +127,7 @@ def find_best_time(ctx: Context, args: dict) -> dict:
     job = Machine(m["name"] if m else "job", kw, length, earliest, finish_by, earliest)
     h = ctx.hours
     options = [
-        (job_cost(s, job, h["buy"], h["sell"], h["surplus"]), s)
+        (job_cost(s, job, h["buy"], h["sell"], _own(h)), s)
         for d in days
         for s in starts(d["start"], job, len(h["buy"]), not_before=ctx.now_index)
     ]
@@ -131,9 +136,9 @@ def find_best_time(ctx: Context, args: dict) -> dict:
     options.sort()
     cost, best = options[0]
     worst_cost, worst = options[-1]
-    own = sum(min(kw, h["surplus"][i]) for i in range(best, best + length)) / (kw * length)
-    lo = job_cost(best, job, h["buy_lo"], h["sell"], h["surplus"])
-    hi = job_cost(best, job, h["buy_hi"], h["sell"], h["surplus"])
+    own = sum(min(kw, _own(h)[i]) for i in range(best, best + length)) / (kw * length)
+    lo = job_cost(best, job, h["buy_lo"], h["sell"], _own(h))
+    hi = job_cost(best, job, h["buy_hi"], h["sell"], _own(h))
     result = {
         "machine": m["name"] if m else None,
         "power_kw": kw,
@@ -153,7 +158,7 @@ def find_best_time(ctx: Context, args: dict) -> dict:
         day_start = next(d["start"] for d in known_days(ctx) if d["start"] <= best < d["end"])
         usual = day_start + m["usual_start"]
         if usual >= ctx.now_index and usual + length <= len(h["buy"]):
-            usual_cost = job_cost(usual, job, h["buy"], h["sell"], h["surplus"])
+            usual_cost = job_cost(usual, job, h["buy"], h["sell"], _own(h))
             result["usual_start"] = when(h, usual, length)
             result["saving_vs_usual_eur"] = _eur(usual_cost - cost)
     return result

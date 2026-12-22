@@ -53,7 +53,7 @@
       <div class="scale" id="scale"></div>
     </div>
     <div class="card">
-      <div class="head"><div><h3>Where the savings come from</h3><div class="sub">Each machine's share, in euros over the period</div></div></div>
+      <div class="head"><div><h3>Where the savings come from</h3><div class="sub">What each one brought, in euros over the period</div></div></div>
       <div id="devices" class="chart"></div>
       <p class="insight" id="devices-text"></p>
     </div>
@@ -81,15 +81,19 @@ const WD = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const asDate = s => new Date(s + 'T12:00:00Z');
 const short = s => { const d = asDate(s); return `${WD[(d.getUTCDay() + 6) % 7]} ${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`; };
-const eur = (v, d = 0) => `€${nf(v, d)}`;
+const eur = (v, d = 0) => `${v < 0 && +v.toFixed(d) !== 0 ? '−' : ''}€${nf(Math.abs(v), d)}`;
+const cents = Math.abs(S.saving_eur) < 100 ? 2 : 0;  // a home saves a few euros: show the cents
 let sel = DAYS.length - 1;
+// measured days: open the newest one with something to see, not a day without a device run
+if (D.measured) for (let i = sel; i >= 0; i--) if (DAYS[i].devices.some(d => d.usual !== d.plan)) { sel = i; break; }
 
 // ── KPIs ───────────────────────────────────────────────────────────────────
 const tile = (label, value, unit, note, cls = '') => `<div class="tile ${cls}"><p>${label}</p><div class="v">${value}${unit ? `<small>${unit}</small>` : ''}</div><div class="n">${note}</div></div>`;
 document.getElementById('kpis').innerHTML = [
-  tile(`Saved in ${S.days} days`, eur(S.saving_eur), '', `${eur(S.usual_eur)} usual bill → ${eur(S.plan_eur)} with the plan`, 'hero'),
-  tile('Per day', eur(S.per_day_eur, 2), '', `about ${eur(S.per_day_eur * 365)} a year at this rate`),
-  tile('Share of the power bill', nf(S.share_pct), '%', 'less than running everything at its usual time'),
+  tile(`Saved in ${S.days} ${D.measured ? 'measured ' : ''}days`, eur(S.saving_eur, cents), '', `${eur(S.usual_eur, cents)} → ${eur(S.plan_eur, cents)} with the plan`, 'hero'),
+  D.measured ? tile('Measured days', short(S.first_day), '', `to ${short(S.last_day)} ${S.last_day.slice(0, 4)}, from Fronius`)
+    : tile('Per day', eur(S.per_day_eur, 2), '', `about ${eur(S.saving_eur / S.days * 365)} a year at this rate`),
+  tile('Share of the power bill', S.usual_eur > 0 ? nf(S.share_pct) : '–', S.usual_eur > 0 ? '%' : '', 'on top of solar and battery'),
   tile('Best day', short(S.best_day), '', `${eur(S.best_day_eur, 2)} saved`),
 ].join('');
 
@@ -101,7 +105,7 @@ const daily = OP.chart(document.getElementById('daily'), c => {
   return {
     ...B,
     grid: { left: 52, right: 56, top: 16, bottom: 30 },
-    tooltip: { ...B.tooltip, trigger: 'axis', formatter: ps => { const d = DAYS[ps[0].dataIndex]; return `<b>${short(d.date)}</b><br>saved <b>${eur(d.saving_eur, 2)}</b><br><span style="color:${c.muted}">${eur(d.usual_eur, 2)} → ${eur(d.plan_eur, 2)} · ${running[ps[0].dataIndex].toFixed(0)} € so far</span>`; } },
+    tooltip: { ...B.tooltip, trigger: 'axis', formatter: ps => { const d = DAYS[ps[0].dataIndex]; return `<b>${short(d.date)}</b><br>saved <b>${eur(d.saving_eur, 2)}</b><br><span style="color:${c.muted}">${eur(d.usual_eur, 2)} → ${eur(d.plan_eur, 2)} · ${eur(running[ps[0].dataIndex], cents)} so far</span>`; } },
     xAxis: { type: 'category', data: DAYS.map(d => short(d.date)), ...B.axis, splitLine: { show: false }, axisLabel: { ...B.axis.axisLabel, hideOverlap: true } },
     yAxis: [{ type: 'value', ...B.axis, axisLabel: { ...B.axis.axisLabel, formatter: '€{value}' } },
       { type: 'value', ...B.axis, splitLine: { show: false }, axisLabel: { ...B.axis.axisLabel, formatter: '€{value}' } }],
@@ -117,7 +121,7 @@ daily.onDraw.push(inst => inst.on('click', p => select(p.dataIndex, true)));
 
 // ── Calendar ───────────────────────────────────────────────────────────────
 function renderCal() {
-  const max = Math.max(...DAYS.map(d => d.saving_eur), 1);
+  const max = Math.max(...DAYS.map(d => d.saving_eur), D.measured ? 0.1 : 1);
   const first = asDate(DAYS[0].date), offset = (first.getUTCDay() + 6) % 7;
   let html = '<span></span>' + WD.map(w => `<span class="wd">${w}</span>`).join('');
   const cells = Array(offset).fill(null).concat(DAYS.map((d, i) => i));
@@ -129,12 +133,12 @@ function renderCal() {
       const i = cells[r + k];
       if (i == null) { html += '<span class="cell empty"></span>'; continue; }
       const v = DAYS[i].saving_eur, a = Math.max(0.08, v / max);
-      html += `<span class="cell ${i === sel ? 'on' : ''}" data-i="${i}" title="${short(DAYS[i].date)}: ${eur(v, 2)}" style="background:rgba(255,95,0,${(a * 0.9).toFixed(2)});color:${a > .55 ? '#fff' : ''}">${nf(v, 0)}</span>`;
+      html += `<span class="cell ${i === sel ? 'on' : ''}" data-i="${i}" title="${short(DAYS[i].date)}: ${eur(v, 2)}" style="background:rgba(255,95,0,${(a * 0.9).toFixed(2)});color:${a > .55 ? '#fff' : ''}">${D.measured ? (Math.abs(v) < 0.005 ? '' : nf(v * 100, 0)) : nf(v, 0)}</span>`;
     }
   }
   document.getElementById('cal').innerHTML = html;
   document.querySelectorAll('.cal .cell[data-i]').forEach(e => e.addEventListener('click', () => select(+e.dataset.i, true)));
-  document.getElementById('scale').innerHTML = `less <i style="background:rgba(255,95,0,.12)"></i><i style="background:rgba(255,95,0,.4)"></i><i style="background:rgba(255,95,0,.65)"></i><i style="background:rgba(255,95,0,.9)"></i> more · numbers in €`;
+  document.getElementById('scale').innerHTML = `less <i style="background:rgba(255,95,0,.12)"></i><i style="background:rgba(255,95,0,.4)"></i><i style="background:rgba(255,95,0,.65)"></i><i style="background:rgba(255,95,0,.9)"></i> more · numbers in ${D.measured ? 'cents' : '€'}`;
 }
 
 // ── Devices ────────────────────────────────────────────────────────────────
@@ -144,14 +148,16 @@ OP.chart(document.getElementById('devices'), c => {
   return {
     ...B,
     grid: { left: 130, right: 60, top: 6, bottom: 20 },
-    tooltip: { ...B.tooltip, formatter: p => `${esc(p.name)}<br><b>${eur(p.value)}</b> (${nf(p.value / S.saving_eur * 100, 0)} % of the saving)` },
+    tooltip: { ...B.tooltip, formatter: p => `${esc(p.name)}<br><b>${eur(p.value, cents)}</b>` },
     xAxis: { type: 'value', ...B.axis, axisLabel: { ...B.axis.axisLabel, formatter: '€{value}' } },
     yAxis: { type: 'category', data: devNames, inverse: true, ...B.axis, splitLine: { show: false }, axisLabel: { ...B.axis.axisLabel, fontSize: 12, color: c.ink } },
     series: [{ type: 'bar', data: devVals, barMaxWidth: 22, itemStyle: { color: c.accent, borderRadius: [0, 6, 6, 0] },
-      label: { show: true, position: 'right', color: c.muted, fontSize: 11, formatter: p => eur(p.value) } }],
+      label: { show: true, position: 'right', color: c.muted, fontSize: 11, formatter: p => eur(p.value, cents) } }],
   };
 });
-document.getElementById('devices-text').innerHTML = devNames.length
+document.getElementById('devices-text').innerHTML = D.measured && devNames.length
+  ? `Your meter sees the whole house, not each device. A run is recognised as an hour that stands out by about the device's power, so this is an estimate.`
+  : devNames.length
   ? `<b>${esc(devNames[0])}</b> contributes most. The shares can add up to a little more or less than the total, because moving one ${W.machine} changes what the others pay.`
   : `No flexible ${W.machines} on this ${W.site} yet.`;
 
@@ -200,7 +206,7 @@ function select(i, scroll) {
   const d = DAYS[sel];
   document.getElementById('replay-title').textContent = `Replay: ${short(d.date)}`;
   document.getElementById('bills').innerHTML = `
-    <div class="bill"><p>Usual times</p><b>${eur(d.usual_eur, 2)}</b></div>
+    <div class="bill"><p>${D.measured ? 'As it was' : 'Usual times'}</p><b>${eur(d.usual_eur, 2)}</b></div>
     <div class="bill"><p>With the plan</p><b>${eur(d.plan_eur, 2)}</b></div>
     <div class="bill save"><p>Saved · ${d.own_pct} % of own power used on site</p><b>${eur(d.saving_eur, 2)}</b></div>`;
   document.getElementById('replay').style.height = `${210 + Math.max(60, d.devices.filter(x => x.role === 'flexible').length * 34)}px`;
@@ -210,7 +216,10 @@ function select(i, scroll) {
 document.getElementById('prev').addEventListener('click', () => select(sel - 1));
 document.getElementById('next').addEventListener('click', () => select(sel + 1));
 
-document.getElementById('foot').textContent = `Each past day is replayed with its real day-ahead prices, the German 2026 tariff (all-in prices and the demand charge) and the weather that actually happened (Open-Meteo archive). The plan is shown that weather as if the forecast had been perfect, so real savings come out a little lower. ${W.Machines} and their allowed hours as set up under ${W.setup}.`;
+const FOOT = 'Both bills have the same solar power, battery and tariff, so what solar and battery save on their own is not counted here. ';
+document.getElementById('foot').textContent = FOOT + (D.measured
+  ? `The days are your home's own measurements (consumption, solar power, battery and grid) with their real day-ahead prices and the German 2026 household tariff. The plan knows each day as it happened, so real savings come out a little lower. On single days the saving can be below zero when moved solar power is missing in the battery the day after.`
+  : `Each past day is replayed with its real day-ahead prices, the German 2026 tariff (all-in prices and the demand charge) and the weather that actually happened (Open-Meteo archive). The plan is shown that weather as if the forecast had been perfect, so real savings come out a little lower. ${W.Machines} and their allowed hours as set up under ${W.setup}.`);
 OP.start();
 select(sel);
 </script>

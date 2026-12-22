@@ -115,7 +115,7 @@ function usualStart(m) {  // the next day whose usual start has not passed yet
 }
 // every machine at its cheapest start this week, largest first, sharing the own surplus
 function planAll() {
-  const left = H.surplus.slice(), res = [];
+  const left = (H.own || H.surplus).slice(), res = [];
   machines.map((m, i) => i).sort((a, b) => machines[b].kw - machines[a].kw).forEach(i => {
     const m = machines[i], mine = left.slice();
     const perDay = DAYS.map((_, d) => bestOn(d, m, mine)).filter(Boolean).sort((a, b) => a.cost - b.cost);

@@ -148,7 +148,7 @@ def week_plan(hours: dict, machines: list[Machine], now_index: int) -> list[dict
     name, start and end (hour index or None), cost, usual_cost, saving (euros), forecast
     (True if any hour of the run has a forecast price, not a published one)."""
     buy, sell, n = hours["buy"], hours["sell"], len(hours["buy"])
-    left = list(hours["surplus"])
+    left = list(hours.get("own", hours["surplus"]))
     day_starts = [d["start"] for d in hours["days"]]
     out: dict[int, dict] = {}
     for i in sorted(range(len(machines)), key=lambda i: -machines[i].kw):
@@ -216,22 +216,58 @@ def describe_plan(hours: dict, plan: list[dict], machines: list[Machine]) -> dic
 # ── The hours ahead, for the cockpit view ───────────────────────────────────
 
 
+def own_power(net_kw: list[float], battery_kwh: float, battery_kw: float) -> list[float]:
+    """kW a machine can take in each hour without the site buying more later: what it costs is
+    only the feed-in payment lost. That is the power that would be sold, plus what the battery
+    can give and get back from solar power that would be sold later. Without this, a run in the
+    evening would look expensive although the battery covers it, and moving it would count as a
+    saving that solar and battery already make.
+
+    net_kw: own power minus base load per hour (negative: the site needs more than it makes).
+    ponytail: the battery starts half full (its real charge is not known live), and a second
+    machine does not see the charge the first one took."""
+    kwh = battery_kwh / 2
+    flow, held, sold = [], [], []
+    for x in net_kw:
+        if x > 0:
+            f = min(x, battery_kw, battery_kwh - kwh)
+        else:
+            f = -min(-x, battery_kw, kwh)
+        kwh += f
+        flow.append(f)
+        held.append(kwh)
+        sold.append(max(0.0, x - f))
+    # backwards: charge can be spared if it is never missing before sold power refills it. What
+    # is held at the end counts as needed, because nothing is known about the time after.
+    out = [0.0] * len(net_kw)
+    spare = 0.0
+    for i in range(len(net_kw) - 1, -1, -1):
+        if i + 1 < len(net_kw):
+            spare = min(held[i], sold[i + 1] + spare)
+        out[i] = sold[i] + min(spare, battery_kw + flow[i])
+    return out
+
+
 def horizon(
     published: pd.Series,
     forecast: pd.DataFrame,
     gen: pd.DataFrame,
-    base_kw: float,
+    base_kw: float | dict,
     tariff,
     tz: str,
     today,
     days: int = 7,
+    battery_kwh: float = 0.0,
+    battery_kw: float = 0.0,
 ) -> dict:
     """Hour by hour from today 00:00 (local) for `days` days: all-in buy price and export
     price (ct/kWh), a likely range on forecast days, the site's surplus own power (kW) and
     whether the price is published or forecast.
 
     published: hourly spot ct/kWh by UTC hour; forecast: ts, p10, p50, p90 (spot ct/kWh);
-    gen: ts, pv_kw, wind_kw (any resolution)."""
+    gen: ts, pv_kw, wind_kw (any resolution). base_kw: one number, or per local date the 24
+    hourly kW the site is expected to use. "surplus" is solar and wind minus that load; "own"
+    also counts what the battery can spare (own_power) and is what a run's cost is based on."""
 
     from offpeak.forecast.outlook import local_day_hours
     from offpeak.tariffs import slot_prices
@@ -257,6 +293,11 @@ def horizon(
     g = gen.set_index("ts").resample("h").mean().reindex(hours)
     own = (g["pv_kw"].fillna(0) + g["wind_kw"].fillna(0)).values
     local = hours.tz_convert(tz)
+    if isinstance(base_kw, dict):
+        base = [base_kw[t.date()][t.hour] for t in local]
+    else:
+        base = [base_kw] * len(local)
+    net = [float(x - b) for x, b in zip(own, base, strict=True)]
     return {
         "t": ((hours - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(seconds=1)).tolist(),
         "hour": local.hour.tolist(),
@@ -264,7 +305,8 @@ def horizon(
         "buy_lo": (p10.values + fees).round(2).tolist(),
         "buy_hi": (p90.values + fees).round(2).tolist(),
         "sell": priced["export_ct"].round(2).tolist(),
-        "surplus": [round(max(0.0, x - base_kw), 2) for x in own],
+        "surplus": [round(max(0.0, x), 2) for x in net],
+        "own": [round(x, 2) for x in own_power(net, battery_kwh, battery_kw)],
         "kind": kind.tolist(),
         "days": [
             {"name": f"{pd.Timestamp(d):%a %-d %b}", "start": s}

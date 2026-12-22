@@ -80,10 +80,11 @@ def test_an_old_plant_is_paid_at_negative_prices_a_new_one_not():
 
 
 def test_tariff_for_picks_by_profile_and_devices():
-    home = tariff_for("home", C.DEFAULT_HOME_COMPONENTS)  # has a heat pump and a wallbox
+    wallbox = C.new_component("ev_charger", "Wallbox", profile="home")
+    home = tariff_for("home", [*C.DEFAULT_HOME_COMPONENTS, wallbox])
     assert home.gross and home.period_of is module3_period
-    plain = [c for c in C.DEFAULT_HOME_COMPONENTS if c.kind not in ("heat_pump", "ev_charger")]
-    assert tariff_for("home", plain).period_of is None
+    # the demo home has no device the grid operator could dim, so no § 14a grid fee
+    assert tariff_for("home", C.DEFAULT_HOME_COMPONENTS).period_of is None
     business = tariff_for("business", C.DEFAULT_COMPONENTS)
     assert not business.gross and business.demand  # a business keeps its RLM tariff
 

@@ -477,10 +477,12 @@ def hours_ahead() -> tuple[dict, int] | None:
         history,
         forecast,
         gen,
-        base_kw=assets.cold_store_kw,
+        base_kw=expected_load(site_components()[0], 7) or assets.cold_store_kw,
         tariff=tariff_for(role(), site_components()[0]),
         tz=MARKET_TZ,
         today=market_today(),
+        battery_kwh=assets.battery_kwh,
+        battery_kw=assets.battery_kw,
     )
     hours["weather_missing"] = weather_missing
     now = int(now_utc().floor("h").timestamp())
@@ -542,11 +544,23 @@ def today_plan(inputs: pd.DataFrame, setup: tuple) -> dict:
     return day
 
 
+def _stamp(slots: pd.DataFrame) -> tuple:
+    """What a kept result based on measurements depends on: new or deleted ones change it."""
+    return (len(slots), slots["ts"].max(), round(float(slots["load_kw"].sum()), 3))
+
+
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
-def savings_replay(end: date, n_days: int, setup: tuple) -> list[dict]:
+def savings_replay(
+    end: date, n_days: int, setup: tuple, stamp: tuple = (), _slots: pd.DataFrame | None = None
+) -> list[dict]:
     """Replay the last `n_days` days up to `end` with the real prices and measured weather:
-    what the usual times cost and what the plan would have cost. About 0.3 s a day."""
+    what the usual times cost and what the plan would have cost.
+
+    With measurements (`_slots`; `stamp` tells Streamlit when they changed) a home's last
+    `n_days` measured days are replayed instead, with their real consumption, solar power and
+    battery. These can end before `end`, on the last day the home uploaded."""
     from offpeak import savings
+    from offpeak.load import measured
     from offpeak.tariffs import tariff_for
 
     comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
@@ -554,6 +568,15 @@ def savings_replay(end: date, n_days: int, setup: tuple) -> list[dict]:
     # The profile comes from the components, not from the sign-in: this also runs in a
     # background thread (saved_recently), which has no browser session to ask.
     profile = comps[0].profile if comps else "business"
+    if _slots is not None:
+        days = [d for d in measured.full_days(_slots, MARKET_TZ) if d <= end][-n_days:]
+        if not days:
+            return []
+        loaded, _, _ = past_prices(days[0], days[-1])
+        tariff = tariff_for(profile, comps)
+        out = savings.replay_measured(loaded, _slots, comps, tariff, MARKET_TZ, days)
+        _REPLAYED[(end, n_days, setup, stamp)] = savings.summary(out)
+        return out
     loaded, _, _ = past_prices(start, end)
     past = archive_weather(start, end, profile)
     assets, _ = components.site_model(comps)
@@ -564,12 +587,19 @@ def savings_replay(end: date, n_days: int, setup: tuple) -> list[dict]:
     return out
 
 
+def measured_replay() -> tuple:
+    """The extra arguments of savings_replay for a home with measurements, else none."""
+    slots, _ = measurements()
+    return (_stamp(slots), slots) if not slots.empty else ()
+
+
 def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
     """The savings summary of the last `n_days` days and its state: "ready", "running" (the
     replay runs in the background, so the dashboard never waits for it) or "failed" (past
     prices or weather could not be loaded; tried again after RETRY_AFTER)."""
     end = market_today() - timedelta(days=1)
-    key = (end, n_days, setup_key(site_components()[0]))
+    call = (end, n_days, setup_key(site_components()[0]), *measured_replay())
+    key = call[:4]  # without the measurements themselves
     if key in _REPLAYED:
         return _REPLAYED[key], "ready"
     failed = _FAILED.get(key)
@@ -582,7 +612,7 @@ def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
 
     def work():
         try:
-            savings_replay(*key)
+            savings_replay(*call)
         except Exception as err:  # shown as "not available right now" on the dashboard
             print(f"offpeak: background savings replay failed: {err}")
             _FAILED[key] = datetime.now(UTC)
@@ -688,6 +718,39 @@ def measured_scene_day(comps, tariff) -> dict | None:
     out = components.measured_day(inputs, comps, measured.hourly_day(slots, day, MARKET_TZ), tariff)
     out["date"] = f"{day:%a %-d %b}"
     return out
+
+
+def expected_load(comps, n_days: int) -> dict[date, list[float]] | None:
+    """The home's own expected consumption for the `n_days` days from today, per day 24 hourly
+    kW without the devices the plan moves (offpeak/load/measured.py). None for a business and
+    for a home without measurements: the base load of the components counts then."""
+    slots, _ = measurements()
+    if slots.empty:
+        return None
+    today = market_today()
+    # the forecast reaches 7 days past the last measurement; older than that, do not train it
+    reaches = slots["ts"].max().tz_convert(MARKET_TZ).date() + timedelta(days=7) >= today
+    found = load_forecast() if reaches else None
+    return _expected_load(
+        _stamp(slots), setup_key(comps), today, n_days, slots, found[0] if found else None
+    )
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=8)
+def _expected_load(stamp, setup, today, n_days, _slots, _forecast):
+    from offpeak.load import measured
+
+    comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
+    days = [today + timedelta(days=i) for i in range(n_days)]
+    return measured.expected_load(
+        _slots, components.site_model(comps)[1], MARKET_TZ, days, _forecast
+    )
+
+
+def with_expected_load(inputs: pd.DataFrame, comps) -> pd.DataFrame:
+    """Today's hourly inputs (demo_site.hourly_inputs) with the home's own consumption."""
+    base = expected_load(comps, 1)
+    return inputs if base is None else inputs.assign(base_kw=base[market_today()])
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=2)

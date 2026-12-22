@@ -102,9 +102,11 @@ def test_demo_home_works_in_the_energy_model():
     assert assets.battery_kwh == pytest.approx(9.6) and assets.turbines == 0
     assert assets.cold_store_kw == pytest.approx(0.3)  # the household base load
     assert assets.base_shape == C.HOUSEHOLD_SHAPE
-    assert {f.key for f in loads} == {"home-heat-pump", "home-wallbox", "home-washer", "home-dryer"}
-    wallbox = next(f for f in loads if f.key == "home-wallbox")
-    assert wallbox.kw == 11  # one charger
+    # only what the real house has: no heat pump, no wallbox
+    assert {f.key for f in loads} == {"home-washer", "home-dryer"}
+    added = C.new_component("ev_charger", "Wallbox", {"count": 1, "kw": 11}, profile="home")
+    _, loads = C.site_model([*C.DEFAULT_HOME_COMPONENTS, added])
+    assert next(f for f in loads if f.key == added.id).kw == 11  # one charger
 
 
 def test_a_whole_day_for_the_demo_home():
@@ -121,7 +123,7 @@ def test_a_whole_day_for_the_demo_home():
     assert len(base) == 24 and sum(base) / 24 == pytest.approx(0.3, abs=0.005)
     assert base[3] == pytest.approx(0.3 * C.HOUSEHOLD_SHAPE[3]) and base[3] < base[15]
     labels = {c["id"]: c["kind_label"] for c in day["components"]}
-    assert labels["home-wallbox"] == "Wallbox" and labels["home-battery"] == "Home battery"
+    assert labels["home-battery"] == "Home battery"
 
 
 def test_check_profile_accepts_the_own_catalogue():
