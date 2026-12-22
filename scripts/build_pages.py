@@ -42,7 +42,9 @@ KIT = """<link rel="stylesheet" href="/assets/fonts.css">
 DATA = """<script>
 let drawn = false;  // a small mistake later on must not take a drawn page away
 addEventListener('load', () => { drawn = true; });
-addEventListener('error', () => { if (!drawn && parent.viewFailed) parent.viewFailed(); });
+// e.error is only there for a real mistake in a script, not for the browser's harmless remarks
+// (about a ResizeObserver, for example)
+addEventListener('error', e => { if (e.error && !drawn && parent.viewFailed) parent.viewFailed(); });
 window.OFFPEAK = parent.offpeakData;
 if (parent === window) location.replace('/');  // opened on its own: there is no data here
 </script>"""

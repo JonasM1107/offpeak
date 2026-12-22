@@ -3,7 +3,7 @@
 <head>
 <!-- Made by scripts/build_pages.py from app/ui/web/weather.html. Do not edit. -->
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-cBfZX0wlpvluU8VCaJNMREA7dp7uPthN+EnxSPvNbMY=' 'sha256-ULhbeYlOUWgu80a22exCUl2vWlpTE4X5YfY3NgM8ozk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-kID1RRrEdHsCp7xctldARiDn2vbYhJmMKhWe1+dbHHw=' 'sha256-ULhbeYlOUWgu80a22exCUl2vWlpTE4X5YfY3NgM8ozk='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/assets/fonts.css">
 <link rel="stylesheet" href="/views/kit.css">
@@ -85,7 +85,9 @@
 <script>
 let drawn = false;  // a small mistake later on must not take a drawn page away
 addEventListener('load', () => { drawn = true; });
-addEventListener('error', () => { if (!drawn && parent.viewFailed) parent.viewFailed(); });
+// e.error is only there for a real mistake in a script, not for the browser's harmless remarks
+// (about a ResizeObserver, for example)
+addEventListener('error', e => { if (e.error && !drawn && parent.viewFailed) parent.viewFailed(); });
 window.OFFPEAK = parent.offpeakData;
 if (parent === window) location.replace('/');  // opened on its own: there is no data here
 </script>

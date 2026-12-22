@@ -178,8 +178,10 @@ shared password, one role per account. What was decided for the new one:
 If the database is down, nobody can sign in (503): the role decides whose data is shown, and it
 cannot be checked then. Whoever is signed in already stays signed in. Limits we know: signing out
 removes the cookie from this browser, but a copy of the token would work until its 24 hours are
-over (all of them stop at once if `OFFPEAK_AUTH_SECRET` is changed); and whoever knows a
-team email can keep its sign-in paused with wrong passwords.
+over (all of them stop at once if `OFFPEAK_AUTH_SECRET` is changed); whoever knows a team email
+can keep its sign-in paused with wrong passwords; and the pause is per email, so somebody sending
+masses of made-up emails is not stopped by us and can slow the sign-in down. Against that helps
+a rate limit in Vercel's firewall for `/api/sign-in`, set in the project, not in the code.
 
 **Migration 008 must be run in Supabase** (SQL Editor, `db/migrations/008_login_attempts.sql`).
 Until then the sign-in works, but every copy of the API counts wrong tries for itself.

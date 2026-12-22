@@ -9,7 +9,8 @@ const LABELS = Object.fromEntries([...document.querySelectorAll('[data-role]')].
 // Where to go afterwards. The address may be written by anybody (a link in a mail), so only
 // our own pages count; anything else leads to the dashboard, never to another site.
 const PAGES = ['/dashboard/', '/power/', '/weather/', '/outlook/'];
-const wanted = new URLSearchParams(location.search).get('next');
+// Vercel shows a page with and without the last slash (/power, /power/): both mean the same.
+const wanted = (new URLSearchParams(location.search).get('next') || '').replace(/\/?$/, '/');
 const next = PAGES.includes(wanted) ? wanted : '/dashboard/';
 
 let role = null;

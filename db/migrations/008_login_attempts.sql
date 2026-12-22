@@ -16,5 +16,7 @@ create table if not exists login_attempts (
 );
 
 create index if not exists login_attempts_email_key_at on login_attempts (email_key, at);
+-- for deleting old rows, whatever their email
+create index if not exists login_attempts_at on login_attempts (at);
 
 alter table login_attempts enable row level security;
