@@ -93,3 +93,12 @@ def test_old_wrong_logins_are_forgotten_so_the_memory_stays_small():
     assert len(auth._FAILED) == 500
     auth.note_failure("ann@example.com", NOW + auth.PAUSE)  # the next try, after the pause
     assert set(auth._FAILED) == {"ann@example.com"}
+
+
+def test_a_made_up_token_with_odd_characters_is_refused_not_a_crash():
+    import base64
+
+    now = datetime(2026, 11, 12, 12, tzinfo=UTC)
+    for body in ("a@b.c|9999999999|é", "a@b.c|9999999999|home|ü", "é"):
+        made_up = base64.urlsafe_b64encode(body.encode()).decode()
+        assert auth.read_session(made_up, now, "secret", {"a@b.c"}) is None, body
