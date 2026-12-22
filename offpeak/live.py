@@ -228,9 +228,20 @@ def saved_machines(engine: Engine | None, role: str, comps) -> tuple[list[dict],
 def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[dict, int] | None:
     """The coming 7 days hour by hour (offpeak/cockpit.py: horizon) and the index of the
     current hour. `outlook` is what price_outlook returned, `week` the site's weather; without
-    it the plan counts no own power and says so in "weather_missing". None if no price of the
-    coming hours is known."""
+    it the plan counts no own power and says so in "weather_missing". None if the price of this
+    hour is not known.
+
+    The plan ends at the first hour without a price: horizon counts in whole days, so after a
+    gap every hour would get the name of an earlier day."""
     history, forecast = outlook
+    now = pd.Timestamp(datetime.now(UTC)).floor("h")
+    expected = pd.date_range(day_slots(market_today(), MARKET_TZ)[0], periods=8 * 24, freq="h")
+    known = history.index.union(pd.DatetimeIndex(forecast["ts"]))
+    gap = expected.difference(known).min()  # NaT if there is none
+    if pd.notna(gap):
+        if gap <= now:
+            return None
+        history, forecast = history[history.index < gap], forecast[forecast["ts"] < gap]
     assets, _ = components.site_model(comps)
     weather_missing = week is None or week.empty
     if weather_missing:
@@ -247,9 +258,7 @@ def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[d
         today=market_today(),
     )
     hours["weather_missing"] = weather_missing
-    now = int(pd.Timestamp(datetime.now(UTC)).floor("h").timestamp())
-    current = next((i for i, t in enumerate(hours["t"]) if t >= now), None)
-    return None if current is None else (hours, current)
+    return hours, hours["t"].index(int(now.timestamp()))
 
 
 def savings_replay(

@@ -21,7 +21,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
 from offpeak import components, dashboard, db, http, live, roles, savings
-from offpeak.analysis import day_detail, hourly_payload
+from offpeak.analysis import covers_days, day_detail, hourly_payload
 from offpeak.config import (
     ENERGY_CHARTS_ATTRIBUTION,
     MARKET_TZ,
@@ -33,7 +33,7 @@ from offpeak.sites import DEMO_CITY, site_for
 from offpeak.timeutils import market_today
 from offpeak.weather import open_meteo
 from offpeak.weather.outlook import daily_outlook, generation, view_payload
-from server.cache import keep
+from server.cache import Briefly, keep
 from server.session import Role
 
 # A visitor is waiting: one quick retry and at most 8 s per answer (like app/data.py)
@@ -116,11 +116,12 @@ def prices(start: date, end: date) -> live.Prices:
 @keep(6 * 3600)
 def past_prices(start: date, end: date) -> live.Prices:
     """Days that are over do not change, so they are kept for hours. An empty answer can only
-    be a mistake of the source: it raises, so that it is tried again soon."""
+    be a mistake of the source: it raises, so that it is tried again soon. With a day missing
+    they are kept only briefly."""
     found = live.load_prices(engine(), start, end, store=False, partial=True)
     if found[0].empty:
         raise LookupError("no past prices")
-    return found
+    return found if covers_days(found[0], start, end, MARKET_TZ) else Briefly(found)
 
 
 @keep(900)
@@ -180,7 +181,7 @@ def replay(role: str, end: date, n_days: int, setup: tuple) -> list[dict]:
     days = live.savings_replay(past, archive_weather(role, start, end), comps, role, end, n_days)
     if not days:
         raise LookupError("no day with full prices and weather")
-    return days
+    return days if covers_days(past, start, end, MARKET_TZ) else Briefly(days)
 
 
 def site_components(role: str) -> tuple[list[components.Component], str]:

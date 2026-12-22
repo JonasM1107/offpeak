@@ -10,7 +10,16 @@ import time
 from functools import wraps
 
 FAILURE_SECONDS = 30  # how long a failure is remembered
+BRIEF_SECONDS = 300  # how long an incomplete result is kept (Briefly)
 now = time.monotonic  # a clock that never jumps; the tests put in their own
+
+
+class Briefly:
+    """Wrap a result in this to have it kept for BRIEF_SECONDS only: it can be shown, but it is
+    incomplete and a better one may be there soon. The caller gets the plain result."""
+
+    def __init__(self, result):
+        self.result = result
 
 
 def keep(seconds: float, entries: int = 16):
@@ -41,6 +50,8 @@ def keep(seconds: float, entries: int = 16):
                     result = function(*args)
                 except Exception as err:
                     error, lasts = err, FAILURE_SECONDS
+                if isinstance(result, Briefly):
+                    result, lasts = result.result, min(seconds, BRIEF_SECONDS)
                 with guard:
                     kept.pop(args, None)  # put it at the end: it is the newest now
                     kept[args] = (now() + lasts, result, error)

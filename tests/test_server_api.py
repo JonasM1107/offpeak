@@ -498,6 +498,26 @@ def test_one_missing_day_does_not_hide_the_stored_ones(engine, monkeypatch, answ
     assert signed_in().get("/api/dashboard").status_code == 200
 
 
+def test_a_day_missing_for_a_moment_is_back_soon(engine, monkeypatch):
+    """Yesterday is not stored and the source fails once: the pages go on without it, but not
+    for the hours that complete past prices and savings are kept."""
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    today = market_today()
+    stored = fake_prices("DE-LU", today - timedelta(days=729), today)
+    yesterday = stored["ts"].dt.tz_convert(TZ).dt.date == today - timedelta(days=1)
+    db.upsert_prices(engine, stored[~yesterday], "DE-LU")
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", down)
+    assert len(signed_in().get("/api/savings").json()["days"]) == 29
+    short = len(visitor().get("/api/prices").json()["prices"]["t"])
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", fake_prices)
+    clock[0] = 700  # savings are made from past prices: each is kept 5 minutes
+    assert len(signed_in().get("/api/savings").json()["days"]) == 30
+    assert len(visitor().get("/api/prices").json()["prices"]["t"]) > short
+
+
 def test_a_database_that_is_down_is_asked_once_and_the_page_can_say_so(monkeypatch):
     """The demo site steps in; without a word it would look like the visitor's own numbers."""
     asked = []
