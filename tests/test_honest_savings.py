@@ -10,7 +10,7 @@ import pytest
 from offpeak import components as C
 from offpeak import demo_site as D
 from offpeak import savings
-from offpeak.cockpit import own_power
+from offpeak.cockpit import Machine, job_cost, own_power, own_used, use_up
 from offpeak.load import measured
 from offpeak.tariffs import tariff_for
 from tests.test_app import APP, offline  # noqa: F401 (offline is autouse: saved answers)
@@ -152,6 +152,17 @@ def test_the_bill_without_offpeak_is_the_measured_one():
     assert low["usual_eur"] < high["usual_eur"]
 
 
+@pytest.mark.parametrize("columns", ["missing", "empty"])
+def test_without_grid_columns_the_bill_is_calculated(columns):
+    slots = house(1, [0.5] * 24)
+    (full,) = replay(1, slots)
+    grid = ["grid_in_kw", "grid_out_kw"]
+    slots = (
+        slots.drop(columns=grid) if columns == "missing" else slots.assign(**dict.fromkeys(grid))
+    )
+    assert replay(1, slots)[0]["usual_eur"] == pytest.approx(full["usual_eur"], abs=1e-3)
+
+
 def test_days_without_measurements_or_prices_are_left_out():
     slots = house(3, with_washing())
     gap = slots[slots["ts"].dt.tz_convert(TZ).dt.date != FIRST + timedelta(days=1)]
@@ -189,14 +200,24 @@ def test_expected_load_needs_a_week():
 
 def test_own_power_counts_what_the_battery_can_spare():
     # evening, night, then a sunny day that sells: the evening can use the battery
-    net = [-0.5] * 4 + [4.0] * 4
-    own = own_power(net, battery_kwh=8, battery_kw=3)
-    assert own[0] == pytest.approx(2.0)  # 4 kWh held, 2 kWh of them needed until the sun
+    own = own_power([-0.5] * 4 + [4.0] * 4, battery_kwh=8, battery_kw=3)
+    assert own.spare[0] == pytest.approx(2.0)  # 4 kWh held, 2 kWh of them needed until the sun
     # no sun ahead: the battery runs empty anyway, so a run costs bought power
-    assert own_power([-0.5] * 12, 4, 3) == [0.0] * 12
+    assert own_power([-0.5] * 12, 4, 3).spare == [0.0] * 12
     # without a battery it is the surplus
-    assert own_power([-1.0, 2.0, -1.0], 0, 0) == [0.0, 2.0, 0.0]
-    assert own_power([], 5, 5) == []
+    none = own_power([-1.0, 2.0, -1.0], 0, 0)
+    assert none.free == [0.0, 2.0, 0.0] and none.spare == [0.0] * 3
+    assert own_power([], 5, 5).free == []
+
+
+def test_a_long_run_uses_the_battery_only_once():
+    own = own_power([-0.5] * 4 + [4.0] * 4, battery_kwh=8, battery_kw=3)
+    run = Machine("m", 2.0, hours=3, earliest=0, latest_end=8, usual_start=0)
+    assert sum(own_used(0, run, own)) == pytest.approx(2.0)  # not 2 kWh in every hour
+    assert job_cost(0, run, [30.0] * 8, [8.0] * 8, own) == pytest.approx((2 * 8 + 4 * 30) / 100)
+    use_up(0, run, own)
+    assert sum(own_used(0, run, own)) == 0  # and a second machine finds none of it
+    assert own.free[-1] > 0  # the sunny hours after it are still there
 
 
 def test_the_hours_ahead_use_the_load_of_each_hour():
@@ -212,7 +233,7 @@ def test_the_hours_ahead_use_the_load_of_each_hour():
     h = horizon(pd.Series(10.0, gen["ts"]), none, gen, base, TARIFF, TZ, today, days=2)
     assert len(h["surplus"]) == 49 and h["surplus"][:12] == [1.0] * 12
     assert h["surplus"][12:24] == [0.0] * 12 and set(h["surplus"][24:]) == {0.6}
-    assert h["own"] == h["surplus"]  # no battery given
+    assert h["own"]["free"] == h["surplus"]  # no battery given
 
 
 # ── the page ────────────────────────────────────────────────────────────────
@@ -251,3 +272,28 @@ def test_the_planning_pages_use_the_measured_consumption(page, monkeypatch):
     at.session_state["measurements_home"] = house(8, with_washing())
     at.switch_page(page).run()
     assert not at.exception and asked
+
+
+def test_only_a_full_measured_day_replaces_the_example(monkeypatch):
+    import data
+
+    monkeypatch.setattr(data, "market_today", lambda: FIRST + timedelta(days=5))
+    day = house(1, with_washing())
+    monkeypatch.setattr(data, "measurements", lambda: (day.iloc[:40], "session"))
+    assert data.measured_replay() == ()  # ten hours: the simulated example stays
+    monkeypatch.setattr(data, "measurements", lambda: (day, "session"))
+    assert data.measured_replay()[1] is day
+    # the same days with corrected grid values are worked out again
+    assert data._stamp(day) != data._stamp(day.assign(grid_in_kw=9.0))
+
+
+def test_days_without_a_consumption_value_stop_no_page(monkeypatch):
+    """35 days of rows, but consumption on 20 only: too few to train, and still a page."""
+    import data
+
+    slots = house(35, with_washing())
+    slots["ts"] += pd.Timestamp(data.market_today(), tz=TZ) - pd.Timestamp("2026-12-07", tz=TZ)
+    slots.loc[slots.index < 15 * 96, "load_kw"] = None
+    monkeypatch.setattr(data, "measurements", lambda: (slots, "session"))
+    monkeypatch.setattr(data, "role", lambda: "home")
+    assert data.load_forecast() is None

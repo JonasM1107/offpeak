@@ -134,17 +134,21 @@ def replay_measured(prices: pd.DataFrame, slots: pd.DataFrame, comps, tariff, tz
             _worth_ct(inputs),
             steer_battery=False,
         ).starts
-        costs = []
+        costs, sold = [], 0.0
         for i in range(len(devices) + 1):  # i = how many devices run at their planned hour
             moved = {f.key for f in devices[:i]}
             starts = {k: planned[k] if k in moved else s for k, s in usual.items()}
             day_cost = QuickCost(inputs, tariff, replace(assets, start_kwh=left[i]), tuple(ran))
             grid, left[i] = day_cost.run(Plan(starts, smart_battery=False))
             costs.append(day_cost.euros(grid))
+            if i == 0:
+                sold = sum(-g for g in grid if g < 0)
         saving = costs[0] - costs[-1]
-        real = bill(m["grid_kw"], inputs, tariff).total  # what the measured day really cost
+        real = costs[0]  # without a measured grid (its columns are optional): the model's bill
+        if "grid_in_kw" in slots and slots.loc[local_day == day, "grid_in_kw"].notna().any():
+            real = bill(m["grid_kw"], inputs, tariff).total  # what the day really cost
+            sold = (-m["grid_kw"]).clip(lower=0).sum()
         sun = m["pv_kw"].sum()
-        sold = (-m["grid_kw"]).clip(lower=0).sum()
         out.append(
             {
                 "date": str(day),

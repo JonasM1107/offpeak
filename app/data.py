@@ -546,7 +546,8 @@ def today_plan(inputs: pd.DataFrame, setup: tuple) -> dict:
 
 def _stamp(slots: pd.DataFrame) -> tuple:
     """What a kept result based on measurements depends on: new or deleted ones change it."""
-    return (len(slots), slots["ts"].max(), round(float(slots["load_kw"].sum()), 3))
+    sums = slots.select_dtypes("number").sum()  # solar, consumption, grid, battery
+    return (len(slots), slots["ts"].max(), *(round(float(x), 3) for x in sums))
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -588,9 +589,14 @@ def savings_replay(
 
 
 def measured_replay() -> tuple:
-    """The extra arguments of savings_replay for a home with measurements, else none."""
+    """The extra arguments of savings_replay for a home with at least one full measured day,
+    else none (the simulated example is shown then)."""
+    from offpeak.load import measured
+
     slots, _ = measurements()
-    return (_stamp(slots), slots) if not slots.empty else ()
+    if slots.empty or measured.last_full_day(slots, MARKET_TZ, market_today()) is None:
+        return ()
+    return (_stamp(slots), slots)
 
 
 def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
@@ -771,4 +777,8 @@ def load_forecast() -> tuple[pd.DataFrame, int] | None:
     slots, _ = measurements()
     if slots.empty or slots["ts"].dt.tz_convert(MARKET_TZ).dt.date.nunique() < MIN_DAYS + 1:
         return None
-    return _load_forecast(slots["ts"].max(), len(slots), role())
+    try:
+        return _load_forecast(slots["ts"].max(), len(slots), role())
+    except ValueError as err:  # days without a consumption value do not count for the model
+        print(f"offpeak: no consumption forecast: {err}")
+        return None
