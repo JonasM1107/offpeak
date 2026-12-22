@@ -192,7 +192,7 @@ def parse_archive(payload: dict) -> pd.DataFrame:
     return gti.merge(rest, on="ts", how="inner").sort_values("ts").reset_index(drop=True)
 
 
-def fetch_archive(site: Site, start, end) -> pd.DataFrame:
+def fetch_archive(site: Site, start, end, timeout: float = HISTORY_TIMEOUT_S) -> pd.DataFrame:
     """Measured weather for the days start..end (both inclusive)."""
     response = http.get(  # large: weeks of hourly data, cached for hours in the app
         OPEN_METEO_ARCHIVE_URL,
@@ -207,7 +207,7 @@ def fetch_archive(site: Site, start, end) -> pd.DataFrame:
             "wind_speed_unit": "ms",
             "timeformat": "unixtime",
         },
-        timeout=HISTORY_TIMEOUT_S,
+        timeout=timeout,
     )
     if response.status_code != 200:
         raise WeatherSourceError(f"Open-Meteo archive HTTP {response.status_code}")

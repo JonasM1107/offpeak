@@ -52,6 +52,13 @@ def get_engine(url: str) -> Engine:
     )
 
 
+def ping(engine: Engine) -> None:
+    """Raises if the database does not answer a query. Connecting alone proves nothing: a
+    pooler accepts connections even while the database behind it is down."""
+    with engine.connect() as conn:
+        conn.execute(text("select 1"))
+
+
 def _clean(value):
     """NaN becomes NULL in the database, never 0."""
     if value is None or (isinstance(value, float) and math.isnan(value)):

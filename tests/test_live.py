@@ -90,6 +90,25 @@ def test_without_database_and_api_the_weather_says_why(monkeypatch):
     assert table is None and "down" in error
 
 
+def test_the_quick_outlook_leaves_out_a_day_it_knows_nothing_about():
+    """Its simple rules copy an earlier day; with that day missing there was an outlook full of
+    gaps, and the page crashed on it."""
+    from offpeak.forecast.outlook import page_payload
+
+    today = market_today()
+
+    def with_gap(start, end):
+        found = hourly_prices(start, min(end, today))
+        found["eur_mwh"] += found["ts"].dt.hour  # not all the same, so there is a cheap block
+        gap = found["ts"].dt.tz_convert(TZ).dt.date == today - timedelta(days=5)
+        return found[~gap], datetime.now(UTC), "database"
+
+    history, out = live.price_outlook(None, today, with_gap)
+    assert out["p50"].notna().all()
+    assert 0 < out["day"].nunique() < 6
+    assert page_payload(history, out, TZ)["days"]
+
+
 # ── The site of a role ───────────────────────────────────────────────────────
 
 

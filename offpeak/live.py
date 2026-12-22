@@ -45,8 +45,14 @@ def _store_quietly(write) -> None:
 # ── The market: the same for everyone ────────────────────────────────────────
 
 
-def load_prices(engine: Engine | None, start: date, end: date, store: bool = True) -> Prices:
-    """Prices for market days start..end: (table, when loaded, 'database' or 'API')."""
+def load_prices(
+    engine: Engine | None, start: date, end: date, store: bool = True, partial: bool = False
+) -> Prices:
+    """Prices for market days start..end: (table, when loaded, 'database' or 'API').
+
+    The API is asked if any day is missing in the database. With `partial`, the stored days
+    are returned if it then fails or has nothing: one missing day does not hide the others."""
+    stored = None
     first = day_slots(start, MARKET_TZ)[0]
     after = day_slots(end, MARKET_TZ)[-1] + timedelta(minutes=15)
     if engine is not None:
@@ -58,7 +64,15 @@ def load_prices(engine: Engine | None, start: date, end: date, store: bool = Tru
             # history before October 2025 is hourly, so count hours per day, not slots
             if covers_days(stored, start, end, MARKET_TZ):
                 return stored, datetime.now(UTC), "database"
-    fetched = energy_charts.fetch_day_ahead(DEMO_SITE.zone, start, end)
+    try:
+        fetched = energy_charts.fetch_day_ahead(DEMO_SITE.zone, start, end)
+    except Exception as err:
+        if not partial or stored is None or stored.empty:
+            raise
+        print(f"offpeak: only the stored prices, the source is down: {err!r}")
+        return stored, datetime.now(UTC), "database"
+    if partial and fetched.empty and stored is not None and not stored.empty:
+        return stored, datetime.now(UTC), "database"
     if store and engine is not None and not fetched.empty:
         _store_quietly(lambda: db.upsert_prices(engine, fetched, DEMO_SITE.zone))
     return fetched, datetime.now(UTC), "API"
@@ -131,7 +145,11 @@ def price_outlook(
         out = quick_outlook(hourly(longer, MARKET_TZ).set_index("ts")["ct"], MARKET_TZ)
     except ValueError:  # too little history
         return None
-    return history, out
+    # The simple rules copy an earlier day. If that day is missing in the history, they have
+    # nothing to say about the day ahead: leave it out, the pages cannot draw it.
+    complete = out["p50"].notna().groupby(out["day"]).transform("all")
+    out = out[complete].reset_index(drop=True)
+    return None if out.empty else (history, out)
 
 
 # ── A site: its weather, its components, its plan ────────────────────────────

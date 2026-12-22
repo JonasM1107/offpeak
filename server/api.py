@@ -39,6 +39,7 @@ from server.session import Role
 # A visitor is waiting: one quick retry and at most 8 s per answer (like app/data.py)
 http.retries = 1
 http.timeout_s = 8
+ARCHIVE_TIMEOUT_S = 15  # up to 90 days of hourly weather in one answer
 
 # The edge keeps an answer 5 minutes (s-maxage), then hands out the old one while it fetches a
 # new one (stale-while-revalidate), and for 6 hours if we answer with an error
@@ -84,8 +85,8 @@ def connected(url: str):
     """The database, if it answers. If not, that is remembered (server/cache.py): one page
     reads several tables, and waiting for each of them would take half a minute."""
     found = db.get_engine(url)
-    with found.connect():
-        return found
+    db.ping(found)
+    return found
 
 
 def engine():
@@ -108,22 +109,15 @@ def engine():
 def prices(start: date, end: date) -> live.Prices:
     """Kept 5 minutes: today's and tomorrow's prices can still arrive. Until tomorrow is
     published, a range that ends tomorrow is never complete in the database, so the source is
-    asked. If that fails, the published days from the database are still worth showing."""
-    try:
-        return live.load_prices(engine(), start, end, store=False)
-    except Exception as err:
-        today = market_today()
-        if end <= today or engine() is None:
-            raise
-        print(f"offpeak: only the published prices, the source is down: {err!r}")
-        return live.load_prices(engine(), start, today, store=False)
+    asked; if it is down, the stored days are still worth showing (partial)."""
+    return live.load_prices(engine(), start, end, store=False, partial=True)
 
 
 @keep(6 * 3600)
 def past_prices(start: date, end: date) -> live.Prices:
     """Days that are over do not change, so they are kept for hours. An empty answer can only
     be a mistake of the source: it raises, so that it is tried again soon."""
-    found = live.load_prices(engine(), start, end, store=False)
+    found = live.load_prices(engine(), start, end, store=False, partial=True)
     if found[0].empty:
         raise LookupError("no past prices")
     return found
@@ -169,7 +163,7 @@ def solar_check(role: str, today: date) -> pd.DataFrame:
 
 @keep(12 * 3600)
 def archive_weather(role: str, start: date, end: date) -> pd.DataFrame:
-    found = open_meteo.fetch_archive(site_for(role), start, end)
+    found = open_meteo.fetch_archive(site_for(role), start, end, timeout=ARCHIVE_TIMEOUT_S)
     if found.empty:
         raise LookupError("no past weather")
     return found
@@ -243,9 +237,9 @@ def get_prices() -> JSONResponse:
         raise unavailable(NO_PRICES, err) from err
     local_day = both["ts"].dt.tz_convert(MARKET_TZ).dt.date
     now, tomorrow = both[local_day == today], both[local_day > today]
-    history = pd.concat([past, now], ignore_index=True)
-    if history.empty:
+    if now.empty:  # today's prices are out since yesterday: without them something is wrong
         raise unavailable(NO_PRICES)
+    history = pd.concat([past, now], ignore_index=True)
     return answer(
         {
             "prices": hourly_payload(history),
