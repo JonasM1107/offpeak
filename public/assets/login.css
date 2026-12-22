@@ -1,0 +1,77 @@
+/* The sign-in page: dark, with glass cards in front of the power lines. The same look as in
+   the Streamlit app (app/ui/components.py, "login screen"). */
+:root { color-scheme: dark; --accent: #FF5F00; --ink: #EEF0F2; --muted: rgba(238, 240, 242, .66); --warm: #FFB27A; }
+@property --trace { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; color: var(--ink); font-family: Inter, system-ui, sans-serif; -webkit-font-smoothing: antialiased;
+  background: radial-gradient(900px 520px at 50% 0%, rgba(255, 95, 0, .16), transparent 70%), #07080A; }
+/* color-scheme: this page is dark, the frame's page is not, and browsers then paint the frame
+   white instead of see-through. Saying "light" for the frame itself keeps it see-through. */
+#background { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; pointer-events: none; color-scheme: light; }
+main { position: relative; z-index: 1; padding: 0 16px 40px; }
+#wait { text-align: center; margin: 30vh 0 0; font-size: 26px; font-weight: 700; color: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite alternate; }
+@keyframes pulse { from { opacity: .4; } to { opacity: 1; } }
+
+/* the glass cards; the light follows the cursor (--mx, --my from views/login_bg.html) */
+section { position: relative; margin: 12vh auto 0; padding: 26px 24px; text-align: center; border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, .12);
+  background: radial-gradient(480px circle at var(--mx, 50%) var(--my, -30%), rgba(255, 138, 61, .14), transparent 45%),
+    linear-gradient(135deg, rgba(255, 255, 255, .09), rgba(255, 255, 255, .02) 55%, rgba(255, 255, 255, .05));
+  -webkit-backdrop-filter: blur(18px) saturate(1.6); backdrop-filter: blur(18px) saturate(1.6);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .22), 0 40px 100px rgba(0, 0, 0, .6);
+  animation: card-in .8s cubic-bezier(.16, 1, .3, 1) .1s both; }
+@keyframes card-in { from { opacity: 0; transform: scale(.86); filter: blur(14px); } 60% { filter: blur(0); } }
+section::before { content: ''; position: absolute; inset: -1.5px; padding: 1.5px; border-radius: 21px; pointer-events: none;
+  background: conic-gradient(from var(--trace), transparent 0 62%, var(--warm) 78%, var(--accent) 88%, transparent 97%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude;
+  animation: trace 1.7s cubic-bezier(.45, 0, .2, 1) .45s both; }
+@keyframes trace { 0% { --trace: 0deg; opacity: 0; } 12%, 80% { opacity: 1; } 100% { --trace: 360deg; opacity: 0; } }
+#roles { max-width: 760px; }
+#login { max-width: 420px; }
+.logo { font-size: 30px; font-weight: 700; letter-spacing: -.03em; color: var(--accent); text-shadow: 0 0 34px rgba(255, 95, 0, .55); }
+.logo b { color: var(--ink); }
+h1 { font-size: 22px; font-weight: 650; margin: 14px 0 4px; }
+.sub { color: var(--muted); font-size: 14px; margin: 0 0 18px; }
+.role-chip { display: inline-block; padding: 4px 12px; border-radius: 999px; font-weight: 600; font-size: 13.5px;
+  background: rgba(255, 95, 0, .18); color: var(--warm); border: 1px solid rgba(255, 95, 0, .4); }
+
+/* step 1: two cards that lean towards the cursor (--rx, --ry, --gx, --gy) */
+.cards { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; perspective: 900px; text-align: left; margin-bottom: 14px; }
+.cards > div { display: flex; flex-direction: column; padding: 18px; border-radius: 18px; border: 1px solid rgba(255, 255, 255, .1);
+  background: radial-gradient(260px circle at var(--gx, 50%) var(--gy, 0%), rgba(255, 138, 61, .16), transparent 60%), rgba(255, 255, 255, .035);
+  transform: rotateX(var(--rx, 0deg)) rotateY(var(--ry, 0deg)); transition: transform .25s, box-shadow .25s, border-color .25s; }
+.cards > div:hover { border-color: rgba(255, 95, 0, .7); box-shadow: 0 24px 60px rgba(255, 95, 0, .22); }
+.cards svg { width: 42px; height: 42px; fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round;
+  filter: drop-shadow(0 0 14px rgba(255, 95, 0, .6)); }
+.cards h3 { font-size: 20px; font-weight: 650; margin: 10px 0 6px; }
+.cards p { color: var(--muted); font-size: 14px; line-height: 1.5; margin: 0 0 14px; flex: 1; }
+
+/* buttons */
+button, .quiet { font: inherit; cursor: pointer; }
+button.primary, button.secondary { width: 100%; padding: 11px 14px; border-radius: 12px; font-weight: 600; font-size: 15px;
+  transition: transform .2s, box-shadow .25s, border-color .2s; }
+button.primary { border: 0; color: #fff; background: linear-gradient(135deg, #FF8A3D, var(--accent) 55%, #E04E00);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 10px 30px rgba(255, 95, 0, .4); }
+button.primary:hover { transform: translateY(-1px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .35), 0 14px 44px rgba(255, 95, 0, .65); }
+button.primary:disabled { opacity: .6; cursor: default; transform: none; }
+button.secondary { color: var(--ink); background: rgba(255, 255, 255, .05); border: 1px solid rgba(255, 255, 255, .18); }
+button.secondary:hover { border-color: var(--accent); color: var(--warm); }
+.quiet { display: inline-block; border: 0; background: none; color: var(--muted); font-size: 14px; text-decoration: none; padding: 7px 10px; }
+.quiet:hover { color: var(--warm); }
+:focus-visible { outline: 2px solid var(--warm); outline-offset: 2px; }
+
+/* step 2: the form */
+form { text-align: left; }
+label { display: block; font-size: 13.5px; color: var(--muted); margin: 0 0 6px; }
+input { width: 100%; padding: 11px 13px; margin-bottom: 14px; font: inherit; font-size: 16px; color: var(--ink); caret-color: var(--accent);
+  background: rgba(255, 255, 255, .05); border: 1px solid rgba(255, 255, 255, .14); border-radius: 12px; transition: box-shadow .25s, border-color .25s; }
+input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px rgba(255, 95, 0, .16), 0 0 28px rgba(255, 95, 0, .3); }
+input:-webkit-autofill { -webkit-text-fill-color: var(--ink); box-shadow: inset 0 0 0 99px #1d1916; }
+#problem { margin: 0 0 14px; padding: 10px 13px; border-radius: 12px; font-size: 14px; line-height: 1.45;
+  background: rgba(255, 77, 77, .14); border: 1px solid rgba(255, 77, 77, .35); color: #FFC9C9; }
+.caption { color: var(--muted); font-size: 13px; margin: 14px 0 6px; }
+
+@media (max-width: 640px) { .cards { grid-template-columns: 1fr; } section { margin-top: 6vh; } }
+@media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } section::before { opacity: 0; } }

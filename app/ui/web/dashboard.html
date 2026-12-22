@@ -153,6 +153,9 @@ setTimeout(() => { document.getElementById('pin').style.left = `${Math.min(100, 
 // ── Tiles, counting up ─────────────────────────────────────────────────────
 const tile = (label, value, note, cls = '', id = '') => `<div class="tile ${cls}"><p>${label}</p><div class="v ${id ? 'count' : ''}" ${id ? `id="${id}"` : ''}>${value}</div><div class="n">${note}</div></div>`;
 const next = A.find(a => a.end_t > Date.now() / 1000);
+// The saving of the last 30 days takes seconds to work out. In Streamlit it is there after a
+// reload; on Vercel the page around this view hands it over later (window.showSaved).
+function drawTiles(again) {
 const S = D.saved;
 document.getElementById('tiles').innerHTML = [
   tile('Your plan saves this week', eur(0), `${A.length} ${W.machine} runs at their best time`, 'hero', 'c-week'),
@@ -160,17 +163,21 @@ document.getElementById('tiles').innerHTML = [
   S ? tile('Saved in the last 30 days', eur(0), `${nf(S.share_pct, 0)} % of the bill, replayed with real prices`, '', 'c-saved')
     : D.saved_state === 'failed'
       ? tile('Saved in the last 30 days', '–', 'past prices or weather are not available right now', 'wait')
-      : tile('Saved in the last 30 days', '<span class="shimmer"></span>', 'being calculated, reload in a minute', 'wait'),
+      : tile('Saved in the last 30 days', '<span class="shimmer"></span>', D.saved_follows ? 'being calculated' : 'being calculated, reload in a minute', 'wait'),
   next ? tile('Next step', `<span id="c-next">${until(next.start_t)}</span>`, `${esc(next.name)} · ${next.when}`)
        : tile('Next step', '–', `no ${W.machine} runs planned`),
 ].join('');
+const show = again ? (id, v) => { document.getElementById(id).textContent = eur(v); } : countUp;  // count up once only
+show('c-week', D.week_saving_eur); show('c-month', D.month_saving_eur); if (S) countUp('c-saved', S.saving_eur);
+}
 function countUp(id, target) {
   const el = document.getElementById(id); if (!el) return;
   const t0 = performance.now(), dur = 900;
   const step = now => { const k = Math.min(1, (now - t0) / dur); el.textContent = eur(target * (1 - Math.pow(1 - k, 3))); if (k < 1) requestAnimationFrame(step); };
   requestAnimationFrame(step);
 }
-countUp('c-week', D.week_saving_eur); countUp('c-month', D.month_saving_eur); if (S) countUp('c-saved', S.saving_eur);
+drawTiles(false);
+window.showSaved = (saved, state) => { D.saved = saved; D.saved_state = state; drawTiles(true); };
 
 // ── Next steps, with live countdowns and ticking off ───────────────────────
 const doneKey = a => `offpeak.done.${a.name}.${a.start_t}`;

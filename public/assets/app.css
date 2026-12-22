@@ -1,0 +1,77 @@
+/* The frame around the views: menu, heading, messages. Looks like the Streamlit app
+   (app/ui/components.py); the views themselves have their own look (views/kit.css). */
+:root {
+  --bg: #F6F5F2; --card: #FFFFFF; --line: #ECE9E4; --ink: #1C1B19; --soft-ink: #4A4640; --muted: #77726A;
+  --accent: #FF5F00; --accent-soft: #FFE9DC; --accent-ink: #B84300; --hover: #FFF4EC;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink);
+  font-family: Inter, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+a, button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ── menu ── */
+#sidebar { position: fixed; inset: 0 auto 0 0; width: 256px; display: flex; flex-direction: column; overflow-y: auto;
+  padding: 26px 14px 18px; border-right: 1px solid var(--line); z-index: 20;
+  background: radial-gradient(420px 260px at 0% 0%, rgba(255, 95, 0, .06), transparent 70%), var(--card); }
+.logo { font-size: 28px; font-weight: 700; letter-spacing: -.04em; text-decoration: none; padding: 0 10px 8px; }
+.logo span { color: var(--accent); }
+#menu h2 { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+  margin: 18px 0 6px 10px; }
+#menu a { position: relative; display: flex; align-items: center; gap: 10px; padding: 8px 12px; margin: 2px 0;
+  border-radius: 12px; font-size: 14.5px; color: var(--soft-ink); text-decoration: none;
+  transition: background .2s, transform .2s cubic-bezier(.2, .8, .2, 1), box-shadow .2s; }
+#menu a::before { content: ''; position: absolute; left: 0; top: 50%; width: 3px; height: 0; border-radius: 3px;
+  background: var(--accent); transform: translateY(-50%); transition: height .2s cubic-bezier(.2, .8, .2, 1); }
+#menu svg { width: 19px; height: 19px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round; }
+#menu a:hover { background: var(--hover); color: var(--ink); transform: translateX(3px); }
+#menu a:hover::before { height: 45%; }
+#menu a:hover svg, #menu a[aria-current] svg { color: var(--accent); }
+#menu a[aria-current] { background: var(--accent-soft); color: var(--ink); font-weight: 600; box-shadow: 0 6px 18px rgba(255, 95, 0, .12); }
+#menu a[aria-current]::before { height: 60%; box-shadow: 0 0 10px rgba(255, 95, 0, .6); }
+#menu .away { margin-left: auto; font-size: 12px; color: var(--muted); }
+#account { margin-top: auto; padding-top: 18px; }
+#account .who { background: var(--bg); border-radius: 14px; padding: 11px 14px; }
+#account b { display: block; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+#account small { color: var(--muted); font-size: 12px; }
+#account button { margin-top: 8px; width: 100%; border: 1px solid var(--line); background: var(--card); border-radius: 12px;
+  padding: 8px; font-size: 13.5px; cursor: pointer; transition: border-color .2s, background .2s; }
+#account button:hover { border-color: var(--accent); background: var(--hover); }
+
+/* ── page ── */
+main { margin-left: 256px; padding: 38px 36px 48px; }
+main > * { max-width: 1250px; margin-left: auto; margin-right: auto; }
+.eyebrow { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; color: var(--muted); font-size: 13.5px; }
+.badge { display: inline-flex; align-items: center; gap: 6px; background: var(--card); border: 1px solid var(--line);
+  border-radius: 999px; padding: 2px 10px; font-size: 12px; font-weight: 500; white-space: nowrap; }
+.badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: #2F9E44; }
+.badge.off::before { background: var(--accent); }
+h1 { font-size: 32px; font-weight: 650; letter-spacing: -.025em; margin: 6px 0 22px; }
+#notice { background: var(--accent-soft); border: 1px solid #FFC4A0; border-radius: 16px; padding: 12px 16px;
+  font-size: 14px; line-height: 1.5; margin-top: 0; margin-bottom: 14px; }
+#view iframe { display: block; width: 100%; height: 900px; border: 0; }
+.wait { color: var(--muted); font-size: 15px; padding: 60px 0; text-align: center; animation: pulse 1.2s ease-in-out infinite alternate; }
+@keyframes pulse { from { opacity: .45; } to { opacity: 1; } }
+.message { background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 34px 28px; text-align: center; }
+.message h2 { margin: 0 0 6px; font-size: 18px; font-weight: 650; }
+.message p { margin: 0 0 18px; color: var(--muted); font-size: 14.5px; line-height: 1.5; }
+.button { display: inline-block; border: 0; border-radius: 12px; padding: 10px 18px; font-weight: 600; font-size: 14.5px; cursor: pointer;
+  text-decoration: none; background: var(--accent-soft); color: var(--accent-ink); }
+.button:hover { background: #FFD9C2; }
+.alone main { margin: 0 auto; max-width: 480px; padding-top: 22vh; }
+
+/* ── small screens: the menu slides in over the page ── */
+#burger { display: none; }
+@media (max-width: 900px) {
+  #sidebar { transform: translateX(-100%); visibility: hidden; transition: transform .25s, visibility .25s; }
+  .menu-open #sidebar { transform: none; visibility: visible; box-shadow: 0 0 0 100vmax rgba(28, 27, 25, .35); }
+  #burger { display: grid; gap: 4px; position: fixed; top: 12px; right: 12px; z-index: 30; padding: 12px 11px; cursor: pointer;
+    border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+  #burger i { width: 18px; height: 2px; border-radius: 2px; background: var(--ink); }
+  main { margin-left: 0; padding: 22px 16px 40px; }
+  .eyebrow { padding-right: 56px; }
+  h1 { font-size: 26px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

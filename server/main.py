@@ -11,12 +11,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
-from fastapi.exceptions import HTTPException
+from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from offpeak import db
-from server import api
+from server import api, signin
 
 load_dotenv()  # locally the settings are in .env; on Vercel they are real ones already
 
@@ -28,6 +28,7 @@ app = FastAPI(
     openapi_url=None,
 )
 app.include_router(api.router)
+app.include_router(signin.router)
 
 
 @app.middleware("http")
@@ -42,8 +43,15 @@ async def private_unless_said_otherwise(request: Request, call_next):
 
 @app.exception_handler(HTTPException)
 def say_what_is_wrong(request: Request, err: HTTPException) -> JSONResponse:
-    """Errors we raise ourselves (not signed in, source down, wrong period), as {"error"}."""
-    return JSONResponse({"error": err.detail}, err.status_code)
+    """Errors we raise ourselves (not signed in, source down, wrong password), as {"error"}."""
+    return JSONResponse({"error": err.detail}, err.status_code, headers=err.headers)
+
+
+@app.exception_handler(RequestValidationError)
+def not_understood(request: Request, err: RequestValidationError) -> JSONResponse:
+    """A request with missing or wrong fields. FastAPI's own answer would repeat what was sent,
+    and at the sign-in that is a password; so only a sentence."""
+    return JSONResponse({"error": "Please check what you entered."}, 422)
 
 
 @app.exception_handler(Exception)

@@ -159,12 +159,43 @@ def email_may_try(email, now: datetime) -> bool:
 
 
 def note_failure(email, now: datetime) -> None:
-    """Remember a wrong login for `email`. Emails whose tries are all older than PAUSE are
-    dropped on the way, so the memory holds the last few minutes only, however many are typed."""
+    """Remember a wrong login for `email`."""
     with _FAILED_LOCK:
-        for old in [e for e, times in _FAILED.items() if all(now - t >= PAUSE for t in times)]:
-            del _FAILED[old]
-        _FAILED.setdefault(normal_email(email), []).append(now)
+        _remember(email, now)
+
+
+def _remember(email, now: datetime) -> None:
+    """Count one try (the caller holds the lock). Emails whose tries are all older than PAUSE
+    are dropped on the way, so the memory holds the last few minutes only, however many are
+    typed."""
+    for old in [e for e, times in _FAILED.items() if all(now - t >= PAUSE for t in times)]:
+        del _FAILED[old]
+    _FAILED.setdefault(normal_email(email), []).append(now)
+
+
+def take_try(email, now: datetime) -> bool:
+    """Check and count in one step, for the web API (server/signin.py): False while `email` is
+    paused, else the try is counted before the password is checked, so many guesses sent at
+    the same moment cannot slip through together. give_back_try undoes it after a right one."""
+    with _FAILED_LOCK:
+        if not may_try(_FAILED.get(normal_email(email), []), now):
+            return False
+        _remember(email, now)
+        return True
+
+
+def give_back_try(email, now: datetime) -> None:
+    """The password was right: the try taken at `now` does not count."""
+    with _FAILED_LOCK:
+        times = _FAILED.get(normal_email(email), [])
+        if now in times:
+            times.remove(now)
+
+
+def attempt_key(email, secret: str) -> str:
+    """What the database stores instead of the email typed at a sign-in (db.take_login_try):
+    a fingerprint that is the same each time but does not show what was typed."""
+    return _sign(f"login attempt|{normal_email(email)}", secret)
 
 
 def forget_failures() -> None:

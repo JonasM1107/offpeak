@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Power · offpeak</title>
+<!-- The frame of a page: menu, heading and the place for the view. It holds no data itself.
+     assets/app.js checks the sign-in, fetches the data and puts the view in. -->
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/fonts.css">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body data-page="power">
+<aside id="sidebar">
+  <a class="logo" href="/dashboard/" aria-label="offpeak, to the dashboard"><span>off</span>peak</a>
+  <nav id="menu" aria-label="Pages"></nav>
+  <div id="account"></div>
+</aside>
+<button id="burger" type="button" aria-label="Menu" aria-controls="sidebar" aria-expanded="false"><i></i><i></i><i></i></button>
+<main>
+  <header id="heading" hidden>
+    <div class="eyebrow"><span id="eyebrow"></span><span class="badge" id="badge"></span></div>
+    <h1 id="title"></h1>
+  </header>
+  <p id="notice" role="status" hidden></p>
+  <div id="view"><p class="wait" role="status">Loading…</p></div>
+</main>
+<noscript>offpeak needs JavaScript to show its charts. Please switch it on.</noscript>
+<script src="/assets/app.js"></script>
+</body>
+</html>
