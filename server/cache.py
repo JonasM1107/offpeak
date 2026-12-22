@@ -7,13 +7,13 @@ difference: every caller gets the same object, so nobody may change what comes b
 
 import threading
 import time
-from collections.abc import Callable
 from functools import wraps
 
 FAILURE_SECONDS = 30  # how long a failure is remembered
+now = time.monotonic  # a clock that never jumps; the tests put in their own
 
 
-def keep(seconds: float, entries: int = 16, clock: Callable[[], float] = time.monotonic):
+def keep(seconds: float, entries: int = 16):
     """Keep a function's result per set of arguments for `seconds`, at most `entries` of them
     (the oldest goes first). Requests that arrive while a result is being made wait for it
     instead of making it again. A failure is remembered for FAILURE_SECONDS only: long enough
@@ -32,7 +32,7 @@ def keep(seconds: float, entries: int = 16, clock: Callable[[], float] = time.mo
             with lock:
                 with guard:
                     found = kept.get(args)
-                if found and clock() < found[0]:
+                if found and now() < found[0]:
                     if found[2] is not None:
                         raise found[2].with_traceback(None)
                     return found[1]
@@ -43,7 +43,7 @@ def keep(seconds: float, entries: int = 16, clock: Callable[[], float] = time.mo
                     error, lasts = err, FAILURE_SECONDS
                 with guard:
                     kept.pop(args, None)  # put it at the end: it is the newest now
-                    kept[args] = (clock() + lasts, result, error)
+                    kept[args] = (now() + lasts, result, error)
                     while len(kept) > entries:
                         oldest = next(iter(kept))
                         del kept[oldest]

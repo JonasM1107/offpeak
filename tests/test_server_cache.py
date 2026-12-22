@@ -4,27 +4,29 @@ import threading
 
 import pytest
 
+from server import cache
 from server.cache import keep
 
 
-class Clock:
-    now = 0.0
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock the test moves itself: clock[0] is the time in seconds."""
+    time = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: time[0])
+    return time
 
-    def __call__(self):
-        return self.now
 
+def test_a_result_is_kept_until_its_time_is_over(clock):
+    calls = []
 
-def test_a_result_is_kept_until_its_time_is_over():
-    clock, calls = Clock(), []
-
-    @keep(60, clock=clock)
+    @keep(60)
     def load(x):
         calls.append(x)
         return x * 2
 
     assert (load(1), load(1)) == (2, 2)
     assert calls == [1]
-    clock.now = 61
+    clock[0] = 61
     load(1)
     assert calls == [1, 1]
 
@@ -37,11 +39,11 @@ def test_each_argument_has_its_own_result():
     assert (load(1), load(2)) == (2, 4)
 
 
-def test_a_failure_is_tried_again_after_half_a_minute_not_at_once():
+def test_a_failure_is_tried_again_after_half_a_minute_not_at_once(clock):
     """A source that is down (or says "too many requests") is not asked by every visitor."""
-    clock, calls = Clock(), []
+    calls = []
 
-    @keep(3600, clock=clock)
+    @keep(3600)
     def load():
         calls.append(1)
         if len(calls) == 1:
@@ -52,7 +54,7 @@ def test_a_failure_is_tried_again_after_half_a_minute_not_at_once():
         with pytest.raises(ValueError, match="down"):
             load()
     assert len(calls) == 1
-    clock.now = 31
+    clock[0] = 31
     assert load() == "fine"
 
 

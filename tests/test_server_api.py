@@ -14,7 +14,7 @@ from offpeak import auth, components, db
 from offpeak.markets import energy_charts
 from offpeak.timeutils import day_slots, market_today
 from offpeak.weather import open_meteo, price_drivers
-from server import api
+from server import api, cache
 from server.main import app
 
 TZ = "Europe/Berlin"
@@ -221,7 +221,7 @@ def test_a_gap_in_the_weather_is_null_not_a_crash(monkeypatch):
 def test_the_dashboard_speaks_for_the_signed_in_role(role):
     data = signed_in(role).get("/api/dashboard").json()
     names = {a["name"] for a in data["actions"]}
-    own = {m["name"] for m in api.live.saved_machines(None, role, components.DEFAULTS[role])}
+    own = {m["name"] for m in api.live.saved_machines(None, role, components.DEFAULTS[role])[0]}
     assert names and names <= own
     assert data["site"]["name"] == ("Demo home" if role == "home" else "Demo site")
     assert data["words"]["machine"] == ("device" if role == "home" else "machine")
@@ -306,6 +306,66 @@ def test_a_source_that_is_down_is_not_asked_by_every_visitor(monkeypatch):
     assert len(asked) == 1
 
 
+def test_a_short_failure_does_not_take_the_past_away_for_hours(monkeypatch):
+    """Energy-Charts answers 404 once: an empty table. Past prices are kept for hours, but not
+    an empty answer."""
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    monkeypatch.setattr(
+        energy_charts, "fetch_day_ahead", lambda *args: energy_charts.empty_prices()
+    )
+    assert signed_in().get("/api/savings").status_code == 503
+    assert visitor().get("/api/prices").status_code == 503
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", fake_prices)
+    clock[0] = 400  # today's and tomorrow's prices, empty before publication, are kept 5 minutes
+    assert signed_in().get("/api/savings").status_code == 200
+    assert visitor().get("/api/prices").status_code == 200
+
+
+def test_the_weather_reasons_come_back_soon_after_a_failure(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    assert visitor().get("/api/outlook").json()["days"][0]["why"] is None
+
+    def drivers(start, end, timeout=30):
+        ts = pd.date_range(pd.Timestamp(start, tz="UTC"), periods=10 * 24, freq="h")
+        return pd.DataFrame({"wind_1": 0.5, "sun_1": 200.0, "temp_1": 5.0}, index=ts)
+
+    monkeypatch.setattr(price_drivers, "fetch_drivers", drivers)
+    clock[0] = 31
+    assert "Strong wind" in visitor().get("/api/outlook").json()["days"][0]["why"]
+
+
+def test_extras_nobody_waits_long_for(monkeypatch):
+    """The reasons and the solar check are nice to have: they get the short wait too."""
+    waits = []
+
+    def slow(*args, timeout=30):
+        waits.append(timeout)
+        down()
+
+    monkeypatch.setattr(price_drivers, "fetch_drivers", slow)
+    monkeypatch.setattr(open_meteo, "fetch_solar_check", slow)
+    assert visitor().get("/api/outlook").status_code == 200
+    assert signed_in().get("/api/weather").status_code == 200
+    assert waits == [8, 8]
+
+
+def test_newly_published_prices_replace_the_estimate_at_the_same_time_everywhere(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+
+    def only_today(zone, start, end):
+        return fake_prices(zone, start, min(end, market_today()))
+
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", only_today)
+    before = visitor().get("/api/outlook").json()["forecast"]["t"][0]
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", fake_prices)
+    clock[0] = 301
+    after = visitor().get("/api/outlook").json()["forecast"]["t"][0]
+    assert after > before  # tomorrow is no longer an estimate
+
+
 # ── With a database ──────────────────────────────────────────────────────────
 
 
@@ -328,3 +388,37 @@ def test_each_role_sees_its_own_saved_machines(engine, monkeypatch):
     db.save_machines(engine, 1, mine, "business")
     assert "Secret kiln" in signed_in("business").get("/api/dashboard").text
     assert "Secret kiln" not in signed_in("home").get("/api/dashboard").text
+
+
+def test_stored_prices_are_shown_while_the_source_is_down_before_publication(engine, monkeypatch):
+    """At 10:00 tomorrow is not out, so the database never has the whole range. Energy-Charts
+    being down must not hide the prices that are stored."""
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+    today = market_today()
+    db.upsert_prices(engine, fake_prices("DE-LU", today - timedelta(days=729), today), "DE-LU")
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", down)
+    data = visitor().get("/api/prices")
+    assert data.status_code == 200
+    assert data.json()["days"][0] is not None and data.json()["days"][1] is None
+    assert visitor().get("/api/outlook").status_code == 200
+    assert signed_in().get("/api/dashboard").status_code == 200
+
+
+def test_a_database_that_is_down_is_asked_once_and_the_page_can_say_so(monkeypatch):
+    """The demo site steps in; without a word it would look like the visitor's own numbers."""
+    asked = []
+
+    class Down:
+        def connect(self):
+            asked.append(1)
+            down()
+
+    monkeypatch.setattr(db, "database_url", lambda: "postgresql://nowhere/none")
+    monkeypatch.setattr(db, "get_engine", lambda url: Down())
+    for path in OWN:
+        r = signed_in().get(path)
+        assert r.status_code == 200
+        assert r.json()["site"]["components_from"] == "unavailable", path
+    assert signed_in().get("/api/dashboard").json()["site"]["machines_from"] == "unavailable"
+    assert len(asked) == 1

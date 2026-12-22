@@ -116,13 +116,14 @@ def test_a_database_that_fails_is_said_and_the_demo_site_steps_in(monkeypatch):
     monkeypatch.setattr(db, "read_machines", down)
     comps, source = live.saved_components(object(), "home")
     assert source == "unavailable" and comps
-    assert live.saved_machines(object(), "home", comps)  # the site's own devices
+    machines, source = live.saved_machines(object(), "home", comps)
+    assert source == "unavailable" and machines  # the site's own devices
 
 
 def test_saved_machines_are_used_and_an_empty_list_stays_empty(engine):
     comps, _ = live.saved_components(engine, "business")
     db.save_machines(engine, 1, [], "business")
-    assert live.saved_machines(engine, "business", comps) == []
+    assert live.saved_machines(engine, "business", comps) == ([], "database")
 
 
 # ── The hours ahead ──────────────────────────────────────────────────────────

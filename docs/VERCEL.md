@@ -97,7 +97,10 @@ twice; `x-vercel-cache` goes from `MISS` to `HIT`.
 **When a source is down.** The same fallbacks as the app (`docs/PROJECT_STANDARDS.md`, section
 4), because both load through `offpeak/live.py`. If nothing can be shown, the answer is status
 503 with `{"error": "<sentence for the visitor>"}`; the reason is only in the log. The failure
-is remembered for 30 seconds, so a source that is down is not asked by every visitor.
+is remembered for 30 seconds, so a source that is down is not asked by every visitor. The same
+holds for the database. The site then shows its demo components, and the answer says so:
+`site.components_from` (and `machines_from` on the dashboard) is `unavailable`, and the page
+must tell the visitor that these are not their own numbers.
 
 | Status | Meaning |
 |---|---|

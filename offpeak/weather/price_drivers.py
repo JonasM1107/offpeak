@@ -94,11 +94,11 @@ def parse_points(payload, variable: str, name: str, shift_hours: int = 0) -> pd.
     return pd.concat(frames).groupby(level=0).mean()  # NaN stays NaN unless every point has it
 
 
-def _get(points, variable: str, start: date, end: date):
+def _get(points, variable: str, start: date, end: date, timeout: float):
     response = http.get(
         OPEN_METEO_PREVIOUS_RUNS_URL,
         params=build_params(points, variable, start, end),
-        timeout=30,  # up to a year of hourly data
+        timeout=timeout,
     )
     payload = response.json() if response.content else {}
     if response.status_code != 200 or (isinstance(payload, dict) and payload.get("error")):
@@ -107,10 +107,11 @@ def _get(points, variable: str, start: date, end: date):
     return payload
 
 
-def fetch_drivers(start: date, end: date) -> pd.DataFrame:
+def fetch_drivers(start: date, end: date, timeout: float = 30) -> pd.DataFrame:
     """Wind (turbine share), sun (W/m²) and temperature (°C) as forecast 1..7 days before
-    each hour, from `start` to `end` (UTC dates, the end may lie in the coming days)."""
-    wind = parse_points(_get(WIND_POINTS, WIND, start, end), WIND, "wind")
-    sun = parse_points(_get(SUN_POINTS, SUN, start, end), SUN, "sun", shift_hours=1)
-    temp = parse_points(_get(TEMP_POINTS, TEMP, start, end), TEMP, "temp")
+    each hour, from `start` to `end` (UTC dates, the end may lie in the coming days). The usual
+    `timeout` is long because it can be a year of hourly data."""
+    wind = parse_points(_get(WIND_POINTS, WIND, start, end, timeout), WIND, "wind")
+    sun = parse_points(_get(SUN_POINTS, SUN, start, end, timeout), SUN, "sun", shift_hours=1)
+    temp = parse_points(_get(TEMP_POINTS, TEMP, start, end, timeout), TEMP, "temp")
     return wind.join(sun, how="outer").join(temp, how="outer")

@@ -141,7 +141,9 @@ def solar_check_params(site: Site, past_days: int) -> dict:
     }
 
 
-def fetch_solar_check(site: Site, past_days: int = 7) -> pd.DataFrame:
+def fetch_solar_check(
+    site: Site, past_days: int = 7, timeout: float = HISTORY_TIMEOUT_S
+) -> pd.DataFrame:
     """Day-ahead solar forecast against satellite measurements for the last days."""
     params = solar_check_params(site, past_days)
     runs = http.get(  # large: weeks of hourly data, cached for hours in the app
@@ -152,12 +154,12 @@ def fetch_solar_check(site: Site, past_days: int = 7) -> pd.DataFrame:
             "hourly": "global_tilted_irradiance_previous_day1",
             "forecast_days": 1,
         },
-        timeout=HISTORY_TIMEOUT_S,
+        timeout=timeout,
     )
     sat = http.get(  # large: weeks of hourly data, cached for hours in the app
         OPEN_METEO_SATELLITE_URL,
         params=params | {"hourly": "global_tilted_irradiance", "forecast_days": 0},
-        timeout=HISTORY_TIMEOUT_S,
+        timeout=timeout,
     )
     for response in (runs, sat):
         if response.status_code != 200:

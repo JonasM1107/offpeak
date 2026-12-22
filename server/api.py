@@ -79,9 +79,25 @@ def unavailable(message: str, err: Exception | None = None) -> HTTPException:
     return HTTPException(503, message)
 
 
+@keep(60)
+def connected(url: str):
+    """The database, if it answers. If not, that is remembered (server/cache.py): one page
+    reads several tables, and waiting for each of them would take half a minute."""
+    found = db.get_engine(url)
+    with found.connect():
+        return found
+
+
 def engine():
+    """The database, or None without one or while it is down: then the sources are asked."""
     url = db.database_url()
-    return db.get_engine(url) if url else None
+    if not url:
+        return None
+    try:
+        return connected(url)
+    except Exception as err:
+        print(f"offpeak: the database does not answer: {err.__class__.__name__}")
+        return None
 
 
 # ── Loading, kept in memory ──────────────────────────────────────────────────
@@ -90,24 +106,50 @@ def engine():
 
 @keep(300)
 def prices(start: date, end: date) -> live.Prices:
-    """Kept 5 minutes: today's and tomorrow's prices can still arrive."""
-    return live.load_prices(engine(), start, end, store=False)
+    """Kept 5 minutes: today's and tomorrow's prices can still arrive. Until tomorrow is
+    published, a range that ends tomorrow is never complete in the database, so the source is
+    asked. If that fails, the published days from the database are still worth showing."""
+    try:
+        return live.load_prices(engine(), start, end, store=False)
+    except Exception as err:
+        today = market_today()
+        if end <= today or engine() is None:
+            raise
+        print(f"offpeak: only the published prices, the source is down: {err!r}")
+        return live.load_prices(engine(), start, today, store=False)
 
 
 @keep(6 * 3600)
 def past_prices(start: date, end: date) -> live.Prices:
-    """Days that are over do not change."""
-    return live.load_prices(engine(), start, end, store=False)
+    """Days that are over do not change, so they are kept for hours. An empty answer can only
+    be a mistake of the source: it raises, so that it is tried again soon."""
+    found = live.load_prices(engine(), start, end, store=False)
+    if found[0].empty:
+        raise LookupError("no past prices")
+    return found
 
 
 @keep(900)
-def price_outlook(today: date):
+def _price_outlook(today: date, published_until: pd.Timestamp | None):
     return live.price_outlook(engine(), today, prices)
 
 
+def price_outlook(today: date):
+    """The outlook, made again as soon as newer prices are out: tomorrow then has real prices
+    and is no longer an estimate."""
+    recent, _, _ = prices(
+        today - timedelta(days=live.OUTLOOK_HISTORY_DAYS), today + timedelta(days=1)
+    )
+    return _price_outlook(today, None if recent.empty else recent["ts"].max())
+
+
 @keep(3 * 3600)
-def price_drivers(start: date, end: date) -> pd.DataFrame | None:
-    return live.price_drivers(engine(), start, end, store=False)
+def price_drivers(start: date, end: date) -> pd.DataFrame:
+    """Raises if there is nothing, so that it is tried again soon."""
+    found = live.price_drivers(engine(), start, end, store=False, timeout=http.timeout_s)
+    if found is None:
+        raise LookupError("no weather for the outlook")
+    return found
 
 
 @keep(600)
@@ -122,12 +164,15 @@ def weather_week(role: str, today: date):
 
 @keep(6 * 3600)
 def solar_check(role: str, today: date) -> pd.DataFrame:
-    return open_meteo.fetch_solar_check(site_for(role), 7)
+    return open_meteo.fetch_solar_check(site_for(role), 7, timeout=http.timeout_s)
 
 
 @keep(12 * 3600)
 def archive_weather(role: str, start: date, end: date) -> pd.DataFrame:
-    return open_meteo.fetch_archive(site_for(role), start, end)
+    found = open_meteo.fetch_archive(site_for(role), start, end)
+    if found.empty:
+        raise LookupError("no past weather")
+    return found
 
 
 @keep(12 * 3600)
@@ -146,15 +191,23 @@ def replay(role: str, end: date, n_days: int, setup: tuple) -> list[dict]:
 
 def site_components(role: str) -> tuple[list[components.Component], str]:
     """Not kept: a change made in the Streamlit app shows at once."""
-    return live.saved_components(engine(), role)
+    comps, source = live.saved_components(engine(), role)
+    return comps, _said_honestly(source)
+
+
+def _said_honestly(source: str) -> str:
+    """'unavailable' instead of 'demo' or 'site' if there is a database but it is down: the
+    page must be able to say that these are not the visitor's own numbers."""
+    return "unavailable" if db.database_url() and engine() is None else source
 
 
 def forget() -> None:
     """Drop everything kept (the tests start each test with this)."""
     for kept in (
+        connected,
         prices,
         past_prices,
-        price_outlook,
+        _price_outlook,
         price_drivers,
         weather_week,
         solar_check,
@@ -164,9 +217,15 @@ def forget() -> None:
         kept.clear()
 
 
-def _site(role: str) -> dict:
+def _site(role: str, source: str) -> dict:
+    """The site for the page's header, and where its components come from."""
     here = site_for(role)
-    return {"name": here.name, "city": DEMO_CITY, "zone": here.zone}
+    return {
+        "name": here.name,
+        "city": DEMO_CITY,
+        "zone": here.zone,
+        "components_from": source,
+    }
 
 
 # ── Open market data ─────────────────────────────────────────────────────────
@@ -209,7 +268,11 @@ def get_outlook() -> JSONResponse:
         raise unavailable(NO_PRICES)
     history, out = found
     # the weather behind each day's short reason; without it the reason is null
-    drivers = price_drivers(today, today + timedelta(days=8))
+    try:
+        drivers = price_drivers(today, today + timedelta(days=8))
+    except Exception as err:
+        print(f"offpeak: outlook without weather reasons: {err!r}")
+        drivers = None
     payload = page_payload(history, out, MARKET_TZ, drivers)
     payload["credits"] = f"{ENERGY_CHARTS_ATTRIBUTION} · {OPEN_METEO_ATTRIBUTION}"
     return answer(payload, SHARED)
@@ -232,7 +295,8 @@ def get_weather(role: Role) -> JSONResponse:
     except Exception as err:
         print(f"offpeak: solar check unavailable: {err!r}")
         check = None
-    assets, _ = components.site_model(site_components(role)[0])
+    comps, source = site_components(role)
+    assets, _ = components.site_model(comps)
     pv_kwp, wind_kw = assets.pv_kwp, assets.turbine_kw * assets.turbines
     gen = generation(week, pv_kwp, wind_kw)
     days = daily_outlook(week, gen, MARKET_TZ)
@@ -250,7 +314,7 @@ def get_weather(role: Role) -> JSONResponse:
         "model": OPEN_METEO_MODEL,
         "fetched_t": int(made_at.timestamp()),  # the page shows it in local time
     }
-    payload["site"] = _site(role)
+    payload["site"] = _site(role, source)
     payload["credits"] = OPEN_METEO_ATTRIBUTION
     return answer(payload, OWN)
 
@@ -275,12 +339,13 @@ def get_dashboard(role: Role) -> JSONResponse:
     ahead = live.hours_ahead(found, week, comps, role) if found else None
     if ahead is None:
         raise unavailable(NO_PRICES)
-    payload = dashboard.payload(*ahead, live.saved_machines(engine(), role, comps), None)
+    machines, machines_source = live.saved_machines(engine(), role, comps)
+    payload = dashboard.payload(*ahead, machines, None)
     payload |= {
         "saved_state": "running",
         "words": roles.words(role),
         "shift": roles.SHIFT[role],
-        "site": _site(role) | {"components_from": source},
+        "site": _site(role, source) | {"machines_from": _said_honestly(machines_source)},
         "credits": f"{ENERGY_CHARTS_ATTRIBUTION} · {OPEN_METEO_ATTRIBUTION}",
     }
     return answer(payload, OWN)
@@ -291,11 +356,11 @@ def get_savings(role: Role, days: str = "30") -> JSONResponse:
     """Savings page: the last 30 or 90 days replayed, day by day, and their totals."""
     if days not in {str(p) for p in PERIODS}:
         raise HTTPException(422, "Choose 30 or 90 days.")
-    comps, _ = site_components(role)
-    words = roles.words(role)
+    comps, source = site_components(role)
+    about = {"words": roles.words(role), "site": _site(role, source)}
     if not components.site_model(comps)[1]:  # nothing whose start can move
         return answer(
-            {"days": [], "summary": savings.summary([]), "words": words, "nothing_to_plan": True},
+            about | {"days": [], "summary": savings.summary([]), "nothing_to_plan": True},
             OWN,
         )
     setup = tuple((c.id, c.kind, c.name, tuple(sorted(c.params.items())), c.profile) for c in comps)
@@ -304,10 +369,10 @@ def get_savings(role: Role, days: str = "30") -> JSONResponse:
     except Exception as err:
         raise unavailable(NO_REPLAY, err) from err
     return answer(
-        {
+        about
+        | {
             "days": replayed,
             "summary": savings.summary(replayed),
-            "words": words,
             "nothing_to_plan": False,
         },
         OWN,

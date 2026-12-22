@@ -9,6 +9,7 @@ Run it locally:  uv run uvicorn server.main:app --reload   (then open http://loc
 
 from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
@@ -17,6 +18,8 @@ from sqlalchemy import text
 
 from offpeak import db
 from server import api
+
+load_dotenv()  # locally the settings are in .env; on Vercel they are real ones already
 
 app = FastAPI(
     title="offpeak API",

@@ -29,6 +29,8 @@ from offpeak.weather.outlook import generation
 
 WEATHER_MAX_AGE = timedelta(hours=6)  # older stored forecasts are refreshed from the API
 
+OUTLOOK_HISTORY_DAYS = 15  # published days price_outlook loads
+
 Prices = tuple[pd.DataFrame, datetime, str]  # the table, when loaded, "database" or "API"
 
 
@@ -63,14 +65,18 @@ def load_prices(engine: Engine | None, start: date, end: date, store: bool = Tru
 
 
 def price_drivers(
-    engine: Engine | None, start: date, end: date, store: bool = True
+    engine: Engine | None,
+    start: date,
+    end: date,
+    store: bool = True,
+    timeout: float | None = None,
 ) -> pd.DataFrame | None:
     """Wind, sun and temperature as forecast 1..7 days before each hour, for the price model.
 
     From the database, which the daily job keeps up to date. If the stored days do not reach
     far enough ahead, only the recent days are fetched again; if the history is missing (the
     first time), the whole range is fetched once. None if nothing can be had: the forecast
-    then runs without weather."""
+    then runs without weather. `timeout` is for a visitor who should not wait the usual 30 s."""
     from offpeak.jobs.ingest_drivers import DAYS_BACK
     from offpeak.weather.price_drivers import fetch_drivers
 
@@ -87,7 +93,8 @@ def price_drivers(
         return stored
     fetch_from = market_today() - timedelta(days=DAYS_BACK) if has_history else start
     try:
-        fetched = fetch_drivers(fetch_from, end)
+        wait = {} if timeout is None else {"timeout": timeout}
+        fetched = fetch_drivers(fetch_from, end, **wait)
     except Exception as err:
         print(f"offpeak: price drivers unavailable: {err}")
         return stored if has_history else None
@@ -105,7 +112,7 @@ def price_outlook(
     the published ones: the stored one from the forecast job, or a quick one from simple rules
     if none is stored. None if there are no prices or too few. `prices` loads the prices of a
     range of days; the caller gives its own, which keeps them for a while."""
-    loaded, _, _ = prices(today - timedelta(days=15), today + timedelta(days=1))
+    loaded, _, _ = prices(today - timedelta(days=OUTLOOK_HISTORY_DAYS), today + timedelta(days=1))
     if loaded.empty:
         return None
     history = hourly(loaded, MARKET_TZ).set_index("ts")["ct"]
@@ -185,16 +192,19 @@ def saved_components(engine: Engine | None, role: str) -> tuple[list[components.
     return ([components.Component(**r) for r in rows], "database") if rows else (demo, "demo")
 
 
-def saved_machines(engine: Engine | None, role: str, comps) -> list[dict]:
-    """The role's saved cockpit machines, or the site's flexible components if none were ever
-    saved (or the database failed)."""
-    saved = None
-    if engine is not None:
-        try:
-            saved = db.read_machines(engine, site_for(role).id, role)
-        except Exception as err:
-            print(f"offpeak: cannot read cockpit_machines: {err}")
-    return cockpit.site_machines(comps) if saved is None else cockpit.clean_machines(saved)
+def saved_machines(engine: Engine | None, role: str, comps) -> tuple[list[dict], str]:
+    """The role's saved cockpit machines ('database'), or the site's flexible components if
+    none were ever saved ('site') or the database failed ('unavailable')."""
+    if engine is None:
+        return cockpit.site_machines(comps), "site"
+    try:
+        saved = db.read_machines(engine, site_for(role).id, role)
+    except Exception as err:
+        print(f"offpeak: cannot read cockpit_machines: {err}")
+        return cockpit.site_machines(comps), "unavailable"
+    if saved is None:
+        return cockpit.site_machines(comps), "site"
+    return cockpit.clean_machines(saved), "database"
 
 
 def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[dict, int] | None:
