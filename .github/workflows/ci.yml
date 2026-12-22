@@ -33,4 +33,8 @@ jobs:
       - name: Dependency audit
         run: |
           uv export --locked --no-hashes --no-dev --format requirements-txt > "$RUNNER_TEMP/requirements.txt"
-          uvx pip-audit --requirement "$RUNNER_TEMP/requirements.txt" --no-deps --disable-pip
+          # One exception: CVE-2026-137940 in Pillow (Streamlit needs it) has no fixed release yet.
+          # It is a crash in Pillow's ImageMath, which nothing here uses. Remove the exception as
+          # soon as Pillow releases a fix (uv lock --upgrade-package pillow).
+          uvx pip-audit --requirement "$RUNNER_TEMP/requirements.txt" --no-deps --disable-pip \
+            --ignore-vuln CVE-2026-137940
