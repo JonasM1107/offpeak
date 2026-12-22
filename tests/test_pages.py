@@ -47,9 +47,18 @@ def test_every_page_opens(path):
     assert page.status_code == 200 and "offpeak" in page.text
 
 
-def test_an_unknown_address_gets_a_page_that_says_so():
-    page = client.get("/nothing-here")
-    assert page.status_code == 404 and "does not exist" in page.text
+def test_an_unknown_address_gets_a_page_that_says_so(monkeypatch):
+    here = client.get("/savings")
+    # on Vercel public/ is not next to the API but on the CDN
+    monkeypatch.setattr(
+        app.router, "routes", [r for r in app.router.routes if getattr(r, "name", "") != "public"]
+    )
+    on_vercel = client.get("/savings")
+    for page in (here, on_vercel):
+        assert page.status_code == 404 and "does not exist" in page.text
+        assert page.headers["content-type"].startswith("text/html")
+    api = client.get("/api/nothing-here")
+    assert api.status_code == 404 and set(api.json()) == {"error"}
 
 
 @pytest.mark.parametrize("name", HTML)

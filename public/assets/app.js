@@ -220,8 +220,10 @@ function showView(data) {
 async function fillSavings(frame, data) {
   let saved = null, state = 'failed';
   try {
-    saved = (await ask('/api/savings?days=30')).summary;
-    state = 'ready';
+    const answer = await ask('/api/savings?days=30');
+    // If the database went away since the page was loaded, this saving is the demo site's and
+    // must not stand next to the visitor's own plan. (Was it away before, the notice says so.)
+    if (answer.site.components_from === data.site.components_from) { saved = answer.summary; state = 'ready'; }
   } catch (err) { /* the tile then says that it is not available */ }
   data.saved = saved; data.saved_state = state;  // in case the view has not started yet
   const show = frame.contentWindow && frame.contentWindow.showSaved;
