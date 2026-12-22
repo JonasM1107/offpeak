@@ -116,7 +116,9 @@ not stored. Storing stays with the jobs and the Streamlit app.
 server connection, so a prepared statement made on one is unknown on the next. psycopg
 prepares queries on its own after a few repeats; `offpeak/db.py` (`connect_args`) turns that
 off for port 6543 and waits at most 5 seconds for a connection. Port 5432 (Streamlit and the
-jobs) is unchanged. Take the address from Supabase → Connect → Transaction pooler.
+jobs) is unchanged. Tried with PgBouncer in transaction mode on a local Postgres: without the
+setting 33 of 300 transactions that end with a commit failed, with it none. Reads did not fail
+either way, so this matters most for writing (phase 3). Take the address from Supabase → Connect → Transaction pooler.
 
 **What the pages must know (phase 2):**
 
