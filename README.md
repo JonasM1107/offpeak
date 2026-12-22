@@ -74,7 +74,7 @@ Then open a new terminal and:
 ```bash
 git clone https://github.com/JonasM1107/offpeak.git
 cd offpeak
-uv sync
+uv sync --group streamlit
 ```
 
 ## Running the application
@@ -82,6 +82,8 @@ uv sync
 ```bash
 uv run streamlit run app/main.py
 ```
+
+The app is moving from Streamlit to Vercel (`docs/VERCEL.md`). The new API runs locally with `uv run uvicorn server.main:app --reload` (http://localhost:8000).
 
 It opens in the browser at http://localhost:8501 with the landing page. Without a database the app still works: it calls the public APIs directly and uses a demo site and demo home.
 
@@ -122,6 +124,7 @@ Lint and format: `uv run ruff check` and `uv run ruff format`. CI runs all three
 
 ```
 app/          Streamlit pages: views/ (one file per page), data.py (cached loading), ui/ (3D scene, cards)
+server/       the new web API for Vercel (FastAPI); public/ its pages (docs/VERCEL.md)
 offpeak/      all logic, no Streamlit: markets, tariffs, weather, generation, load, forecast (ML),
               cockpit (planning), savings, assistant (Ollie), auth, db.py, jobs
 db/           database migrations (run once in Supabase, in order) and supabase/job_clock.sql,

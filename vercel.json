@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["fra1"],
+  "functions": {
+    "server/main.py": {
+      "excludeFiles": "{tests/**,app/**,scripts/**,docs/**,data/**,db/**,.github/**,**/__pycache__/**}"
+    }
+  }
+}

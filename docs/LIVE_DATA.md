@@ -19,7 +19,7 @@ This is the code version of the *offpeak — Live Data Tech Setup* doc (11 Nov 2
 Every `ts` is a timezone-aware UTC slot start.
 
 ```bash
-uv sync
+uv sync --group streamlit
 ```
 
 ```bash

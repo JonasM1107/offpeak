@@ -15,7 +15,7 @@ Student final project for Introduction to Programming, Nova SBE. Three people: J
 
 ## Running things
 
-- Install or update libraries: `uv sync`. Add one: `uv add <name>`. Never use `pip` or `python -m venv`.
+- Install or update libraries: `uv sync --group streamlit` (the Streamlit app is its own group, so Vercel does not install it). Add one: `uv add <name>`, then refresh `app/requirements.txt` with the export command in its first lines. Never use `pip` or `python -m venv`.
 - Tests: `uv run pytest`
 - Lint and format: `uv run ruff check --fix` and `uv run ruff format`
 - App: `uv run streamlit run app/main.py`
