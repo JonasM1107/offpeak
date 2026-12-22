@@ -1,0 +1,159 @@
+"""Loading prices, weather and the outlook (offpeak/live.py): the database first, the APIs for
+what is missing. The Streamlit pages test the same functions through app/data.py; here is
+what the web API needs on top: loading without ever writing, and each source failing."""
+
+from datetime import UTC, datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from offpeak import components, db, live
+from offpeak.markets import energy_charts
+from offpeak.sites import DEMO_SITE
+from offpeak.timeutils import day_slots, market_today
+from offpeak.weather import open_meteo
+
+TZ = "Europe/Berlin"
+
+
+def hourly_prices(start, end) -> pd.DataFrame:
+    slots = day_slots(start, TZ)[0], day_slots(end, TZ)[-1]
+    ts = pd.date_range(*slots, freq="h")
+    return pd.DataFrame(
+        {"ts": ts, "eur_mwh": 80.0, "resolution_min": 60, "source": "energy-charts"}
+    )
+
+
+def week_of_weather() -> pd.DataFrame:
+    ts = pd.date_range(day_slots(market_today(), TZ)[0], periods=7 * 24, freq="h")
+    values = {c: 1.0 for c in db.WEATHER_COLUMNS}
+    return pd.DataFrame({"ts": ts, **values})
+
+
+def no_api(*args, **kwargs):
+    raise AssertionError("the API must not be asked")
+
+
+def test_prices_in_the_database_are_used_without_asking_the_api(engine, monkeypatch):
+    today = market_today()
+    db.upsert_prices(engine, hourly_prices(today, today), DEMO_SITE.zone)
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", no_api)
+    table, _, source = live.load_prices(engine, today, today)
+    assert source == "database" and len(table) >= 23
+
+
+def test_missing_prices_come_from_the_api_and_are_stored_only_if_asked(engine, monkeypatch):
+    today = market_today()
+    monkeypatch.setattr(
+        energy_charts, "fetch_day_ahead", lambda zone, start, end: hourly_prices(start, end)
+    )
+    first, after = day_slots(today, TZ)[0], day_slots(today, TZ)[-1]
+
+    _, _, source = live.load_prices(engine, today, today, store=False)
+    assert source == "API"
+    assert db.read_prices(engine, DEMO_SITE.zone, first, after).empty
+
+    live.load_prices(engine, today, today)
+    assert not db.read_prices(engine, DEMO_SITE.zone, first, after).empty
+
+
+def test_missing_weather_is_not_stored_when_only_reading(engine, monkeypatch):
+    monkeypatch.setattr(
+        open_meteo, "fetch_weather", lambda site, days=7, timeout=None: week_of_weather()
+    )
+    table, _, error, source = live.weather_week(engine, DEMO_SITE, store=False)
+    assert source == "API" and error is None and not table.empty
+    start = day_slots(market_today(), TZ)[0]
+    stored, _ = db.read_latest_weather(engine, DEMO_SITE.id, start, start + timedelta(days=7))
+    assert stored.empty
+
+
+def test_an_old_stored_forecast_beats_none_when_the_api_is_down(engine, monkeypatch):
+    old = datetime.now(UTC) - timedelta(hours=9)
+    db.upsert_weather(engine, week_of_weather(), DEMO_SITE.id, old)
+
+    def down(*args, **kwargs):
+        raise ConnectionError("Open-Meteo is down")
+
+    monkeypatch.setattr(open_meteo, "fetch_weather", down)
+    table, run_at, error, source = live.weather_week(engine, DEMO_SITE, store=False)
+    assert source == "database" and error is None and not table.empty
+    assert abs(run_at - old) < timedelta(seconds=1)
+
+
+def test_without_database_and_api_the_weather_says_why(monkeypatch):
+    def down(*args, **kwargs):
+        raise ConnectionError("Open-Meteo is down")
+
+    monkeypatch.setattr(open_meteo, "fetch_weather", down)
+    table, _, error, _ = live.weather_week(None, DEMO_SITE)
+    assert table is None and "down" in error
+
+
+# ── The site of a role ───────────────────────────────────────────────────────
+
+
+def test_a_site_nobody_changed_shows_the_demo_components(engine):
+    comps, source = live.saved_components(engine, "home")
+    assert source == "demo"
+    assert [c.id for c in comps] == [c.id for c in components.DEFAULTS["home"]]
+
+
+def test_each_role_reads_only_its_own_components(engine):
+    pv = components.DEFAULTS["business"][0]
+    row = {"id": "mine", "kind": pv.kind, "name": "Only for the business", "params": pv.params}
+    db.save_components(engine, 1, [row], "business")
+    comps, source = live.saved_components(engine, "business")
+    assert source == "database" and [c.name for c in comps] == ["Only for the business"]
+    assert "Only for the business" not in [c.name for c in live.saved_components(engine, "home")[0]]
+
+
+def test_a_database_that_fails_is_said_and_the_demo_site_steps_in(monkeypatch):
+    def down(*args, **kwargs):
+        raise ConnectionError("no database")
+
+    monkeypatch.setattr(db, "read_components", down)
+    monkeypatch.setattr(db, "read_machines", down)
+    comps, source = live.saved_components(object(), "home")
+    assert source == "unavailable" and comps
+    assert live.saved_machines(object(), "home", comps)  # the site's own devices
+
+
+def test_saved_machines_are_used_and_an_empty_list_stays_empty(engine):
+    comps, _ = live.saved_components(engine, "business")
+    db.save_machines(engine, 1, [], "business")
+    assert live.saved_machines(engine, "business", comps) == []
+
+
+# ── The hours ahead ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def outlook():
+    """Prices up to today and a forecast for the two days after."""
+    today = market_today()
+    published = hourly_prices(today, today)
+    history = published.set_index("ts")["eur_mwh"] / 10
+    ts = pd.date_range(history.index.max() + timedelta(hours=1), periods=48, freq="h")
+    return history, pd.DataFrame({"ts": ts, "p10": 5.0, "p50": 8.0, "p90": 11.0})
+
+
+def test_without_weather_the_plan_counts_no_own_power_and_says_so(outlook):
+    comps = components.DEFAULTS["business"]
+    hours, now = live.hours_ahead(outlook, None, comps, "business")
+    assert hours["weather_missing"] is True
+    assert set(hours["surplus"]) == {0.0}
+    current = int(pd.Timestamp(datetime.now(UTC)).floor("h").timestamp())
+    assert hours["t"][now] == current
+
+
+def test_with_weather_it_is_not_missing(outlook):
+    comps = components.DEFAULTS["business"]
+    hours, _ = live.hours_ahead(outlook, week_of_weather(), comps, "business")
+    assert hours["weather_missing"] is False
+
+
+def test_no_known_hour_ahead_is_none_not_an_empty_plan(outlook):
+    history, forecast = outlook
+    old = history.set_axis(history.index - timedelta(days=30))
+    assert live.hours_ahead((old, forecast.iloc[:0]), None, [], "business") is None

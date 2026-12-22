@@ -13,7 +13,7 @@ from functools import cache
 
 import pandas as pd
 from dotenv import load_dotenv
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, make_url, text
 
 
 def database_url() -> str | None:
@@ -23,13 +23,32 @@ def database_url() -> str | None:
     return url or None
 
 
+TRANSACTION_POOLER_PORT = 6543  # Supabase's pooler in transaction mode
+
+
+def connect_args(url: str) -> dict:
+    """Extra connection settings for Supabase's pooler in transaction mode, which the web API
+    uses (docs/VERCEL.md); nothing for any other address.
+
+    That pooler gives every transaction to whichever server connection is free. psycopg
+    prepares a query on the server after a few repeats and then only calls it by name; the
+    next connection does not know that name and the query fails. prepare_threshold=None turns
+    preparing off. connect_timeout: a visitor waits at most 5 seconds for a database that is
+    down, then the API continues without it."""
+    if make_url(url).port != TRANSACTION_POOLER_PORT:
+        return {}
+    return {"prepare_threshold": None, "connect_timeout": 5}
+
+
 @cache
 def get_engine(url: str) -> Engine:
     """One connection pool per database address."""
     # Supabase shows "postgresql://..."; SQLAlchemy needs to be told to use psycopg 3.
     if url.startswith("postgresql://") or url.startswith("postgres://"):
         url = "postgresql+psycopg://" + url.split("://", 1)[1]
-    return create_engine(url, pool_pre_ping=True, pool_size=2, max_overflow=2)
+    return create_engine(
+        url, pool_pre_ping=True, pool_size=2, max_overflow=2, connect_args=connect_args(url)
+    )
 
 
 def _clean(value):

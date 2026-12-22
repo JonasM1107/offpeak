@@ -21,8 +21,8 @@ logic in `offpeak/` stays as it is.
 | Phase | What | State |
 |---|---|---|
 | 0 | Dependencies split, API skeleton, Vercel settings, size check | done |
-| 1 | Read-only API: prices, outlook, weather, dashboard, savings; edge caching | next |
-| 2 | Pages: landing page, sign-in, dashboard, Power, Weather, Outlook | |
+| 1 | Read-only API: prices, outlook, weather, dashboard, savings; edge caching | done |
+| 2 | Pages: landing page, sign-in, dashboard, Power, Weather, Outlook | next |
 | 3 | Writing: sign-in, site editor, cockpit, My data uploads (through Supabase Storage) | |
 | 4 | Ollie (streamed) and the 3D site view | |
 | 5 | API tests replace the Streamlit AppTests; both apps run side by side; then switch over | |
@@ -60,7 +60,75 @@ picks up unless asked for. pvlib (with scipy) and scikit-learn stay; they fit.
 - Responses up to 4.5 MB unless streamed.
 - Hobby (free) plan: one region and no commercial use. For customers we need Pro.
 - Serverless functions open many short database connections: use Supabase's pooler in
-  transaction mode (port 6543) for the API's `DATABASE_URL` (phase 1 checks the settings).
+  transaction mode (port 6543) for the API's `DATABASE_URL` (settings: phase 1 below).
+
+## Phase 1: the read-only API
+
+`server/api.py` has one endpoint per page. It returns the JSON the page's view draws today,
+made by the same functions in `offpeak/`.
+
+| Endpoint | Page | Who may read it | Kept at the edge |
+|---|---|---|---|
+| `/api/prices` | Power | everyone | 5 minutes |
+| `/api/outlook` | Price outlook | everyone | 5 minutes |
+| `/api/weather` | Weather & solar | signed in | never |
+| `/api/dashboard` | Dashboard | signed in | never |
+| `/api/savings?days=30` or `90` | Savings | signed in | never |
+
+**Why two are open and three are not.** Vercel's edge keeps an answer for everybody and does not
+look at cookies. So only what is the same for everyone and holds nothing about a site may be
+kept there: market prices, which are public, and our outlook on them. The other three show a
+site's components, machines and bills. They need a sign-in and say `private, no-store`.
+Weather is one of them because it also shows how much solar and wind power the site has. An
+endpoint that says nothing about keeping gets `private, no-store` too (`server/main.py`).
+
+**Who is asking** (`server/session.py`): the cookie `offpeak_session` holds the same signed token
+as today's sign-in. The role, and with it the site, comes only from that token. No endpoint
+sets the cookie yet: that is the sign-in in phase 2, and it must set `HttpOnly`, `Secure` and
+`SameSite=Lax`.
+
+**Edge caching.** `s-maxage=300, stale-while-revalidate=300, stale-if-error=21600`: fresh for 5
+minutes, then the old answer once more while a new one is fetched, and for up to 6 hours if we
+answer with an error. Tomorrow's prices so appear a few minutes after they are published.
+Behind the edge, `server/cache.py` keeps results in memory for the same times as the
+Streamlit app. To check after a deployment: `curl -I https://<project>.vercel.app/api/prices`
+twice; `x-vercel-cache` goes from `MISS` to `HIT`.
+
+**When a source is down.** The same fallbacks as the app (`docs/PROJECT_STANDARDS.md`, section
+4), because both load through `offpeak/live.py`. If nothing can be shown, the answer is status
+503 with `{"error": "<sentence for the visitor>"}`; the reason is only in the log. The failure
+is remembered for 30 seconds, so a source that is down is not asked by every visitor.
+
+| Status | Meaning |
+|---|---|
+| 401 | not signed in, or the sign-in has expired |
+| 422 | a period other than 30 or 90 days |
+| 503 | prices, weather or past data could not be loaded |
+
+**It only reads.** Data that is missing in the database is fetched from the source and shown, but
+not stored. Storing stays with the jobs and the Streamlit app.
+
+**Supabase's pooler in transaction mode (port 6543).** It hands each transaction to any free
+server connection, so a prepared statement made on one is unknown on the next. psycopg
+prepares queries on its own after a few repeats; `offpeak/db.py` (`connect_args`) turns that
+off for port 6543 and waits at most 5 seconds for a connection. Port 5432 (Streamlit and the
+jobs) is unchanged. Take the address from Supabase → Connect → Transaction pooler.
+
+**What the pages must know (phase 2):**
+
+- The dashboard answer has no 30-day saving (`saved` is null): the replay takes seconds, and
+  Vercel may pause a function once it has answered, so it cannot go on in the background. The
+  page asks `/api/savings?days=30` and fills that card with its `summary`.
+- A missing number is `null`, never `NaN`.
+- Weather gives the time of the forecast as `meta.fetched_t` (unix seconds); the page shows it
+  in local time.
+- A home's own consumption forecast (a dashboard card made from real measurements) has no
+  endpoint yet.
+
+**Known overlap:** `hours_ahead` and `savings_replay` exist in `offpeak/live.py` and, with the
+browser tab's own changes, in `app/data.py`. Pull request 47 changes how savings are counted
+and replays a home's measured days. Once it is merged, `offpeak/live.py` must do the same, or
+the two apps show different savings.
 
 ## Setting up the Vercel project (once)
 
@@ -68,7 +136,8 @@ picks up unless asked for. pvlib (with scipy) and scikit-learn stay; they fit.
    "Other"); root directory: the repository root.
 2. Settings → Environment Variables: the same names as `.env.example` (`DATABASE_URL`,
    `OFFPEAK_EDITORS`, `OFFPEAK_PASSWORD_HASH`, `OFFPEAK_AUTH_SECRET`, `ANTHROPIC_API_KEY`).
-   Values from the team password manager, never in the repository.
+   Values from the team password manager, never in the repository. `DATABASE_URL` is the
+   exception: here it is the transaction pooler's address (port 6543), not the session pooler's.
 3. Deploy. `https://<project>.vercel.app/` shows the placeholder page; it reads
    `/api/health` and says whether the database is reachable.
 

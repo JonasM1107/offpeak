@@ -1,0 +1,330 @@
+"""The read-only web API (server/api.py): what each page gets, who may have it, how long it may
+be kept, and what happens when a source is down. No network and no shared database: the
+sources are replaced by made-up prices and weather around today."""
+
+import json
+import math
+from datetime import UTC, datetime, timedelta
+
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+
+from offpeak import auth, components, db
+from offpeak.markets import energy_charts
+from offpeak.timeutils import day_slots, market_today
+from offpeak.weather import open_meteo, price_drivers
+from server import api
+from server.main import app
+
+TZ = "Europe/Berlin"
+SECRET = "test-secret"
+EMAIL = "test@example.com"
+SHARED = ["/api/prices", "/api/outlook"]
+OWN = ["/api/weather", "/api/dashboard", "/api/savings"]
+
+
+def down(*args, **kwargs):
+    raise ConnectionError("https://source.example/secret-looking-address is down")
+
+
+def fake_prices(zone, start, end) -> pd.DataFrame:
+    """Hourly prices, cheap at noon. Tomorrow is out; nothing later is."""
+    end = min(end, market_today() + timedelta(days=1))
+    ts = pd.date_range(day_slots(start, TZ)[0], day_slots(end, TZ)[-1], freq="h")
+    hour = ts.tz_convert(TZ).hour
+    return pd.DataFrame(
+        {
+            "ts": ts,
+            "eur_mwh": [90 - 60 * math.exp(-((h - 13) ** 2) / 8) for h in hour],
+            "resolution_min": 60,
+            "source": "energy-charts",
+        }
+    )
+
+
+def fake_weather(ts) -> pd.DataFrame:
+    sun = [max(0.0, 600 * math.sin((h - 6) / 12 * math.pi)) for h in ts.tz_convert(TZ).hour]
+    return pd.DataFrame(
+        {
+            "ts": ts,
+            "gti_wm2": sun,
+            "ghi_wm2": sun,
+            "precip_mm": 0.0,
+            "temp_c": 12.0,
+            "cloud_pct": 40.0,
+            "wind_ms": 5.0,
+            "weather_code": 2.0,
+        }
+    )
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(db, "database_url", lambda: None)
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", fake_prices)
+    monkeypatch.setattr(
+        open_meteo,
+        "fetch_weather",
+        lambda site, days=7, timeout=None: fake_weather(
+            pd.date_range(day_slots(market_today(), TZ)[0], periods=days * 24, freq="h")
+        ),
+    )
+    monkeypatch.setattr(
+        open_meteo,
+        "fetch_archive",
+        lambda site, start, end: fake_weather(
+            pd.date_range(day_slots(start, TZ)[0], day_slots(end, TZ)[-1], freq="h")
+        ),
+    )
+    monkeypatch.setattr(open_meteo, "fetch_solar_check", down)
+    monkeypatch.setattr(price_drivers, "fetch_drivers", down)
+    monkeypatch.setenv("OFFPEAK_EDITORS", EMAIL)
+    monkeypatch.setenv("OFFPEAK_AUTH_SECRET", SECRET)
+    api.forget()  # nothing kept from the test before
+
+
+def visitor(token: str | None = None) -> TestClient:
+    return TestClient(app, cookies={"offpeak_session": token} if token else None)
+
+
+def token(role: str | None = "business", email=EMAIL, secret=SECRET, now=None) -> str:
+    return auth.make_token(email, now or datetime.now(UTC), secret, role=role)
+
+
+def signed_in(role: str = "business") -> TestClient:
+    return visitor(token(role))
+
+
+# ── Who may read what ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("path", OWN)
+def test_a_sites_own_data_needs_a_sign_in(path):
+    r = visitor().get(path)
+    assert r.status_code == 401
+    assert set(r.json()) == {"error"}
+    assert r.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.parametrize("path", OWN)
+def test_a_token_that_does_not_count_is_refused(path):
+    bad = {
+        "made up": "not-a-token",
+        "signed with another secret": token(secret="other"),
+        "expired": token(now=datetime.now(UTC) - timedelta(hours=25)),
+        "no longer an editor": token(email="gone@example.com"),
+        "from before roles existed": token(role=None),
+    }
+    for why, value in bad.items():
+        assert visitor(value).get(path).status_code == 401, why
+
+
+def test_without_a_secret_on_the_server_nobody_is_signed_in(monkeypatch):
+    signed = token()
+    monkeypatch.delenv("OFFPEAK_AUTH_SECRET")
+    assert visitor(signed).get("/api/dashboard").status_code == 401
+
+
+@pytest.mark.parametrize("path", OWN)
+def test_own_data_is_never_kept_on_the_way(path):
+    r = signed_in().get(path)
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.parametrize("path", SHARED)
+def test_market_data_is_open_and_kept_at_the_edge(path):
+    r = visitor().get(path)
+    assert r.status_code == 200
+    assert "public" in r.headers["cache-control"] and "s-maxage=" in r.headers["cache-control"]
+    assert "set-cookie" not in r.headers  # Vercel does not keep an answer that sets a cookie
+
+
+@pytest.mark.parametrize("path", SHARED)
+def test_the_open_answers_are_the_same_whoever_asks(path):
+    """They are kept for everybody, so nothing about an account or its site may be in them."""
+    assert visitor().get(path).json() == signed_in("home").get(path).json()
+
+
+def test_the_open_endpoints_never_read_a_site(monkeypatch):
+    monkeypatch.setattr(db, "read_components", down)
+    monkeypatch.setattr(db, "read_machines", down)
+    monkeypatch.setattr(db, "read_measurements", down)
+    monkeypatch.setattr(api, "site_components", down)
+    for path in SHARED:
+        assert visitor().get(path).status_code == 200
+
+
+@pytest.mark.parametrize("path", SHARED + OWN + ["/api/health"])
+def test_nothing_can_be_written(path):
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        assert signed_in().request(method, path).status_code == 405, method
+
+
+def test_answers_nobody_thought_about_are_not_kept():
+    assert visitor().get("/api/health").headers["cache-control"] == "private, no-store"
+    assert "no-store" in visitor().get("/api/nothing-here").headers["cache-control"]
+
+
+# ── What the pages get ───────────────────────────────────────────────────────
+
+
+def test_prices_have_two_years_and_the_published_days():
+    data = visitor().get("/api/prices").json()
+    assert set(data) == {"prices", "days", "credits"}
+    assert len(data["prices"]["t"]) == len(data["prices"]["ct"]) > 700 * 24
+    today, tomorrow = data["days"]
+    assert today["windows"][2]["hours"] == 3
+    assert tomorrow["name"] != today["name"]
+
+
+def test_before_publication_tomorrow_is_null(monkeypatch):
+    def only_today(zone, start, end):
+        return fake_prices(zone, start, min(end, market_today()))
+
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", only_today)
+    today, tomorrow = visitor().get("/api/prices").json()["days"]
+    assert today is not None and tomorrow is None
+
+
+def test_the_outlook_covers_the_days_after_the_published_ones():
+    data = visitor().get("/api/outlook").json()
+    assert data["forecast"]["t"][0] == data["published"]["t"][-1] + 3600
+    assert data["days"][0]["why"] is None  # no weather reason: that source is down here
+
+
+def test_weather_has_the_forecast_and_the_sites_own_power():
+    data = signed_in().get("/api/weather").json()
+    assert len(data["days"]) == 7
+    assert data["meta"]["pv_kwp"] > 0
+    assert max(data["series"]["pv_kw"]) > 0
+    assert data["accuracy"]["days"] == []  # the solar check is down: the block stays empty
+
+
+def test_a_gap_in_the_weather_is_null_not_a_crash(monkeypatch):
+    def with_gap(site, days=7, timeout=None):
+        week = fake_weather(
+            pd.date_range(day_slots(market_today(), TZ)[0], periods=days * 24, freq="h")
+        )
+        week.loc[5, "temp_c"] = float("nan")
+        return week
+
+    monkeypatch.setattr(open_meteo, "fetch_weather", with_gap)
+    r = signed_in().get("/api/weather")
+    assert r.status_code == 200
+    assert "NaN" not in r.text
+    assert r.json()["series"]["temp_c"][5] is None
+
+
+@pytest.mark.parametrize("role", ["home", "business"])
+def test_the_dashboard_speaks_for_the_signed_in_role(role):
+    data = signed_in(role).get("/api/dashboard").json()
+    names = {a["name"] for a in data["actions"]}
+    own = {m["name"] for m in api.live.saved_machines(None, role, components.DEFAULTS[role])}
+    assert names and names <= own
+    assert data["site"]["name"] == ("Demo home" if role == "home" else "Demo site")
+    assert data["words"]["machine"] == ("device" if role == "home" else "machine")
+    assert data["now"]["level"] in ("cheap", "normal", "expensive")
+    assert data["weather_missing"] is False
+
+
+def test_the_address_cannot_choose_another_role():
+    data = signed_in("home").get("/api/dashboard?role=business&site_id=1").json()
+    assert data["site"]["name"] == "Demo home"
+
+
+def test_savings_replay_the_asked_period():
+    data = signed_in().get("/api/savings?days=30").json()
+    assert data["summary"]["days"] == len(data["days"]) == 30
+    assert data["days"][-1]["date"] == str(market_today() - timedelta(days=1))
+
+
+@pytest.mark.parametrize("days", ["0", "31", "-30", "100000", "abc", ""])
+def test_savings_refuse_any_other_period(days):
+    r = signed_in().get(f"/api/savings?days={days}")
+    assert r.status_code == 422
+    assert "30 or 90" in r.json()["error"]
+
+
+def test_a_site_with_nothing_to_move_says_so(monkeypatch):
+    nothing_moves = [
+        c for c in components.DEFAULTS["business"] if not components.site_model([c])[1]
+    ]
+    assert nothing_moves
+    monkeypatch.setattr(api, "site_components", lambda role: (nothing_moves, "database"))
+    data = signed_in().get("/api/savings").json()
+    assert data["days"] == [] and data["nothing_to_plan"] is True
+
+
+# ── A source is down ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("path", SHARED + ["/api/dashboard", "/api/savings"])
+def test_without_prices_there_is_a_clear_message(path, monkeypatch):
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", down)
+    r = signed_in().get(path)
+    assert r.status_code == 503
+    assert "could not be loaded" in r.json()["error"]
+    assert "source.example" not in r.text  # no internal details
+    # an error is never kept; Vercel then serves the last good answer (stale-if-error)
+    assert r.headers["cache-control"] == "private, no-store"
+
+
+def test_without_weather_the_weather_page_gets_a_message_and_the_dashboard_goes_on(monkeypatch):
+    monkeypatch.setattr(open_meteo, "fetch_weather", down)
+    r = signed_in().get("/api/weather")
+    assert r.status_code == 503 and "not available" in r.json()["error"]
+    data = signed_in().get("/api/dashboard")
+    assert data.status_code == 200 and data.json()["weather_missing"] is True
+
+
+def test_without_the_weather_archive_savings_say_so(monkeypatch):
+    monkeypatch.setattr(open_meteo, "fetch_archive", down)
+    assert signed_in().get("/api/savings").status_code == 503
+
+
+def test_an_error_nobody_expected_shows_no_details(monkeypatch):
+    monkeypatch.setattr(api.savings, "summary", down)
+    client = TestClient(app, cookies={"offpeak_session": token()}, raise_server_exceptions=False)
+    r = client.get("/api/savings")
+    assert r.status_code == 500
+    assert "source.example" not in r.text and r.json()["error"]
+    assert r.headers["cache-control"] == "private, no-store"
+
+
+def test_a_source_that_is_down_is_not_asked_by_every_visitor(monkeypatch):
+    asked = []
+
+    def counted(*args):
+        asked.append(1)
+        down()
+
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", counted)
+    for _ in range(5):
+        assert visitor().get("/api/prices").status_code == 503
+    assert len(asked) == 1
+
+
+# ── With a database ──────────────────────────────────────────────────────────
+
+
+def test_reading_leaves_the_database_as_it_was(engine, monkeypatch):
+    """Everything is missing in the database, so everything is fetched, and still nothing is
+    written: only the jobs and the Streamlit app store data."""
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+    before = db.table_status(engine)
+    for path in SHARED + OWN:
+        assert signed_in().get(path).status_code == 200, path
+    assert db.table_status(engine) == before
+    assert json.dumps(before).count('"rows": 0') == len(db.TABLES)
+
+
+def test_each_role_sees_its_own_saved_machines(engine, monkeypatch):
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+    mine = [{"name": "Secret kiln", "kw": 20, "hours": 3, "earliest": 0, "latest": 24}]
+    db.save_machines(engine, 1, mine, "business")
+    assert "Secret kiln" in signed_in("business").get("/api/dashboard").text
+    assert "Secret kiln" not in signed_in("home").get("/api/dashboard").text
