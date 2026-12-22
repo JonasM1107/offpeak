@@ -148,7 +148,10 @@ function drawMenu(me) {
 async function signOut(button) {
   button.disabled = true;
   try {
-    const response = await fetch('/api/sign-out', { method: 'POST', signal: AbortSignal.timeout(20000) });
+    const response = await fetch('/api/sign-out', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      signal: AbortSignal.timeout(20000),
+    });
     if (!response.ok) throw new Error();
     location.replace('/');
   } catch (err) {  // say so: the person may be about to leave a shared computer

@@ -19,6 +19,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import ProgrammingError
 
 from offpeak import auth, db, roles
 from offpeak.sites import DEMO_CITY, site_for
@@ -34,7 +35,8 @@ NO_DATABASE = "Signing in is not possible right now. Please try again in a few m
 def from_our_own_page(sec_fetch_site: Annotated[str | None, Header()] = None) -> None:
     """Refuse a request that another website made the visitor's browser send. Every current
     browser says in this header where a request comes from, and no page can change it. (A
-    program without a browser sends none; it has no visitor's cookie to misuse.)"""
+    program without a browser sends none, and neither do browsers from before 2023. For those
+    counts that both addresses take JSON only, which another site cannot send.)"""
     if sec_fetch_site not in (None, "same-origin"):
         raise HTTPException(403, "Please sign in on the offpeak page itself.")
 
@@ -52,15 +54,18 @@ class Login(BaseModel):
 
 def _take_try(engine, email: str, now: datetime, secret: str):
     """Count this try. Returns a function that gives it back after a right password, or raises
-    429 while the email is paused. The count is in the database, because many copies of this
-    API can run at once; without a database, or before migration 008 was run, each copy counts
-    for itself."""
+    429 while the email is paused (503 if the count cannot be read). The count is in the
+    database, because many copies of this API can run at once; without a database, or before
+    migration 008 was run, each copy counts for itself."""
     if engine is not None:
         key = auth.attempt_key(email, secret)
         try:
             number = db.take_login_try(engine, key, auth.MAX_ATTEMPTS, auth.PAUSE)
-        except Exception as err:
-            print(f"offpeak: wrong logins are only counted in memory: {err.__class__.__name__}")
+        except ProgrammingError:  # the table is not there yet: migration 008
+            print("offpeak: wrong logins are only counted in memory: run migration 008")
+        except Exception as err:  # the database just went away: do not hand out new tries
+            print(f"offpeak: cannot count a login try: {err.__class__.__name__}")
+            raise HTTPException(503, NO_DATABASE) from err
         else:
             if number is None:
                 raise _paused()
@@ -130,8 +135,9 @@ def sign_in(login: Login) -> JSONResponse:
 
 
 @router.post("/sign-out", dependencies=[Depends(from_our_own_page)])
-def sign_out() -> JSONResponse:
-    """Remove the cookie from this browser. Works for everyone, signed in or not."""
+def sign_out(nothing: dict) -> JSONResponse:
+    """Remove the cookie from this browser. Works for everyone, signed in or not. The page
+    sends an empty JSON object, {}, only because it is JSON (see from_our_own_page)."""
     response = JSONResponse({"ok": True})
     response.delete_cookie(COOKIE, httponly=True, secure=True, samesite="lax")
     return response

@@ -168,7 +168,7 @@ shared password, one role per account. What was decided for the new one:
 |---|---|
 | A script in a page steals the token | The cookie is `HttpOnly`: no script can read it. No answer contains it |
 | Somebody listens in | `Secure`: only sent over https (and on `http://localhost`, except in Safari) |
-| Another website uses a visitor's sign-in | `SameSite=Lax`, and requests that the browser marks as coming from elsewhere are refused (`Sec-Fetch-Site`) |
+| Another website uses a visitor's sign-in | `SameSite=Lax`, and requests that the browser marks as coming from elsewhere are refused (`Sec-Fetch-Site`; for old browsers: only JSON is accepted) |
 | Guessing the password | 5 wrong tries pause an email for 5 minutes. Many copies of the API can run at once, so the count is in the database (migration 008), and a try is counted before it is checked |
 | Finding out who has an account | A wrong email and a wrong password get the same answer and take as long |
 | A link that leads to another site after the sign-in | `?next=` accepts only our own four pages |

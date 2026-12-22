@@ -7,9 +7,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from offpeak import auth, db, roles
-from server import api
+from server import api, signin
 from server.main import app
 
 SECRET = "test-secret"
@@ -60,7 +61,7 @@ def test_signing_in_opens_the_pages_and_signing_out_closes_them():
     assert me.json()["site"]["name"] == "Demo home"
     hours = (me.json()["until_t"] - datetime.now(UTC).timestamp()) / 3600
     assert 23.9 < hours <= 24
-    assert client.post("/api/sign-out").status_code == 200
+    assert client.post("/api/sign-out", json={}).status_code == 200
     assert client.get("/api/me").status_code == 401
 
 
@@ -117,7 +118,21 @@ def test_a_form_or_plain_text_from_elsewhere_is_not_accepted_as_json():
     for kind in ("text/plain", "application/x-www-form-urlencoded"):
         r = browser().post("/api/sign-in", content=text_body, headers={"content-type": kind})
         assert r.status_code == 422, kind
+        r = browser().post("/api/sign-out", content="{}", headers={"content-type": kind})
+        assert r.status_code == 422 and "set-cookie" not in r.headers, kind
     assert browser().post("/api/sign-in", content=text_body).status_code == 422
+    assert browser().post("/api/sign-out").status_code == 422
+
+
+def test_only_signing_in_and_out_is_open_to_everyone():
+    """Like the list in test_server_api.py: a new address here is closed until someone decides
+    in this test that it is open."""
+    open_to_all = {"/api/sign-in", "/api/sign-out"}
+    for route in signin.router.routes:
+        if route.path not in open_to_all:
+            for method in route.methods:
+                r = browser().request(method, route.path)
+                assert r.status_code == 401, route.path
 
 
 @pytest.mark.parametrize("path", ["/api/sign-in", "/api/sign-out"])
@@ -208,6 +223,16 @@ def test_before_the_migration_the_count_is_kept_in_memory(database):
     with database.begin() as conn:
         conn.execute(text("drop table login_attempts"))
     check_the_pause()
+
+
+def test_a_database_that_goes_away_gives_no_new_tries(database, monkeypatch):
+    def gone(*args):
+        raise OperationalError("select", {}, Exception("connection to 10.0.0.1 lost"))
+
+    monkeypatch.setattr(db, "take_login_try", gone)
+    right, wrong = sign_in(browser()), sign_in(browser(), password="wrong")
+    assert right.status_code == wrong.status_code == 503  # and nothing tells them apart
+    assert right.json() == wrong.json() and "10.0.0.1" not in right.text
 
 
 # ── The role ─────────────────────────────────────────────────────────────────
