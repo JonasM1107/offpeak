@@ -32,7 +32,8 @@ def connect_args(url: str) -> dict:
 
     That pooler gives every transaction to whichever server connection is free. psycopg
     prepares a query on the server after a few repeats and then only calls it by name; the
-    next connection does not know that name and the query fails. prepare_threshold=None turns
+    next connection does not know that name and the query fails. (Mostly writes: after a read
+    SQLAlchemy rolls back, and psycopg then forgets its names.) prepare_threshold=None turns
     preparing off. connect_timeout: a visitor waits at most 5 seconds for a database that is
     down, then the API continues without it."""
     if make_url(url).port != TRANSACTION_POOLER_PORT:
@@ -49,6 +50,13 @@ def get_engine(url: str) -> Engine:
     return create_engine(
         url, pool_pre_ping=True, pool_size=2, max_overflow=2, connect_args=connect_args(url)
     )
+
+
+def ping(engine: Engine) -> None:
+    """Raises if the database does not answer a query. Connecting alone proves nothing: a
+    pooler accepts connections even while the database behind it is down."""
+    with engine.connect() as conn:
+        conn.execute(text("select 1"))
 
 
 def _clean(value):

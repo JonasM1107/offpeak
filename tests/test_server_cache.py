@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from server import cache
-from server.cache import keep
+from server.cache import Briefly, keep
 
 
 @pytest.fixture
@@ -91,3 +91,15 @@ def test_visitors_at_the_same_moment_share_one_load():
         t.join(5)
     assert results == ["done"] * 5
     assert len(calls) == 1
+
+
+def test_an_incomplete_result_is_kept_only_briefly(clock):
+    answers = [Briefly("most of it"), "all of it"]
+
+    @keep(3600)
+    def load():
+        return answers.pop(0)
+
+    assert (load(), load()) == ("most of it", "most of it")
+    clock[0] = 301
+    assert load() == "all of it"

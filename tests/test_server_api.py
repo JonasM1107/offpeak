@@ -75,7 +75,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(
         open_meteo,
         "fetch_archive",
-        lambda site, start, end: fake_weather(
+        lambda site, start, end, timeout=30: fake_weather(
             pd.date_range(day_slots(start, TZ)[0], day_slots(end, TZ)[-1], freq="h")
         ),
     )
@@ -181,10 +181,13 @@ def test_every_other_address_of_the_api_needs_a_sign_in():
 def test_the_open_health_check_does_not_ask_the_database_every_time(monkeypatch):
     asked = []
 
+    class Connection:
+        def execute(self, query):
+            asked.append(1)
+
     class Fine:
         def connect(self):
-            asked.append(1)
-            return contextlib.nullcontext()
+            return contextlib.nullcontext(Connection())
 
     monkeypatch.setattr(db, "database_url", lambda: "postgresql://somewhere/fine")
     monkeypatch.setattr(db, "get_engine", lambda url: Fine())
@@ -362,6 +365,52 @@ def test_the_weather_reasons_come_back_soon_after_a_failure(monkeypatch):
     assert "Strong wind" in signed_in().get("/api/outlook").json()["days"][0]["why"]
 
 
+def test_a_pooler_that_answers_without_its_database_is_not_reachable(monkeypatch):
+    """Supabase's pooler accepts a connection even when Postgres behind it is down: only a
+    query shows it."""
+
+    class Connection:
+        def execute(self, query):
+            down()
+
+    class Pooler:
+        def connect(self):
+            return contextlib.nullcontext(Connection())
+
+    monkeypatch.setattr(db, "database_url", lambda: "postgresql://pooler/half-dead")
+    monkeypatch.setattr(db, "get_engine", lambda url: Pooler())
+    assert visitor().get("/api/health").json()["database"] == "unreachable"
+
+
+def test_no_prices_for_today_is_an_error_not_an_empty_page_for_everyone(monkeypatch):
+    """Kept at the edge, an answer without today would replace the last good one."""
+
+    def no_today(zone, start, end):
+        return fake_prices(zone, start, end) if end < market_today() else down()
+
+    def empty_today(zone, start, end):
+        found = fake_prices(zone, start, end)
+        return found if end < market_today() else found.iloc[:0]
+
+    for answer in (no_today, empty_today):
+        api.forget()
+        monkeypatch.setattr(energy_charts, "fetch_day_ahead", answer)
+        r = visitor().get("/api/prices")
+        assert r.status_code == 503 and "no-store" in r.headers["cache-control"]
+
+
+def test_a_slow_weather_archive_does_not_hold_the_savings_page_for_a_minute(monkeypatch):
+    waits = []
+
+    def slow(site, start, end, timeout=30):
+        waits.append(timeout)
+        down()
+
+    monkeypatch.setattr(open_meteo, "fetch_archive", slow)
+    assert signed_in().get("/api/savings").status_code == 503
+    assert waits == [15]
+
+
 def test_extras_nobody_waits_long_for(monkeypatch):
     """The reasons and the solar check are nice to have: they get the short wait too."""
     waits = []
@@ -429,6 +478,44 @@ def test_stored_prices_are_shown_while_the_source_is_down_before_publication(eng
     assert data.json()["days"][0] is not None and data.json()["days"][1] is None
     assert signed_in().get("/api/outlook").status_code == 200
     assert signed_in().get("/api/dashboard").status_code == 200
+
+
+@pytest.mark.parametrize("answer", [down, lambda *args: energy_charts.empty_prices()])
+def test_one_missing_day_does_not_hide_the_stored_ones(engine, monkeypatch, answer):
+    """A gap in two years of stored prices, and the source is down or answers with nothing."""
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+    today = market_today()
+    stored = fake_prices("DE-LU", today - timedelta(days=729), today)
+    gap = stored["ts"].dt.tz_convert(TZ).dt.date == today - timedelta(days=5)
+    db.upsert_prices(engine, stored[~gap], "DE-LU")
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", answer)
+    r = visitor().get("/api/prices")
+    assert r.status_code == 200
+    assert len(r.json()["prices"]["t"]) == len(stored) - 24
+    assert r.json()["days"][0] is not None
+    assert signed_in().get("/api/outlook").status_code == 200
+    assert signed_in().get("/api/dashboard").status_code == 200
+
+
+def test_a_day_missing_for_a_moment_is_back_soon(engine, monkeypatch):
+    """Yesterday is not stored and the source fails once: the pages go on without it, but not
+    for the hours that complete past prices and savings are kept."""
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    today = market_today()
+    stored = fake_prices("DE-LU", today - timedelta(days=729), today)
+    yesterday = stored["ts"].dt.tz_convert(TZ).dt.date == today - timedelta(days=1)
+    db.upsert_prices(engine, stored[~yesterday], "DE-LU")
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", down)
+    assert len(signed_in().get("/api/savings").json()["days"]) == 29
+    short = len(visitor().get("/api/prices").json()["prices"]["t"])
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", fake_prices)
+    clock[0] = 700  # savings are made from past prices: each is kept 5 minutes
+    assert len(signed_in().get("/api/savings").json()["days"]) == 30
+    assert len(visitor().get("/api/prices").json()["prices"]["t"]) > short
 
 
 def test_a_database_that_is_down_is_asked_once_and_the_page_can_say_so(monkeypatch):

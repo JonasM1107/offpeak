@@ -90,6 +90,25 @@ def test_without_database_and_api_the_weather_says_why(monkeypatch):
     assert table is None and "down" in error
 
 
+def test_the_quick_outlook_leaves_out_a_day_it_knows_nothing_about():
+    """Its simple rules copy an earlier day; with that day missing there was an outlook full of
+    gaps, and the page crashed on it."""
+    from offpeak.forecast.outlook import page_payload
+
+    today = market_today()
+
+    def with_gap(start, end):
+        found = hourly_prices(start, min(end, today))
+        found["eur_mwh"] += found["ts"].dt.hour  # not all the same, so there is a cheap block
+        gap = found["ts"].dt.tz_convert(TZ).dt.date == today - timedelta(days=5)
+        return found[~gap], datetime.now(UTC), "database"
+
+    history, out = live.price_outlook(None, today, with_gap)
+    assert out["p50"].notna().all()
+    assert 0 < out["day"].nunique() < 6
+    assert page_payload(history, out, TZ)["days"]
+
+
 # ── The site of a role ───────────────────────────────────────────────────────
 
 
@@ -158,3 +177,24 @@ def test_no_known_hour_ahead_is_none_not_an_empty_plan(outlook):
     history, forecast = outlook
     old = history.set_axis(history.index - timedelta(days=30))
     assert live.hours_ahead((old, forecast.iloc[:0]), None, [], "business") is None
+
+
+def test_todays_prices_missing_never_show_tomorrows_as_the_price_now(outlook):
+    history, forecast = outlook
+    only_later = history.set_axis(history.index + timedelta(days=1))
+    assert live.hours_ahead((only_later, forecast), None, [], "business") is None
+
+
+def test_the_plan_ends_at_a_gap_instead_of_naming_days_wrongly(outlook):
+    """offpeak/cockpit.py counts the days in whole days: with a day missing in between, every
+    later day would carry the name of the one before."""
+    history, forecast = outlook
+    comps = components.DEFAULTS["business"]
+    whole, now = live.hours_ahead(outlook, None, comps, "business")
+    first_day, second_day = forecast.iloc[:24], forecast.iloc[24:]
+    assert len(first_day) and len(second_day)
+
+    hours, same_now = live.hours_ahead((history, second_day), None, comps, "business")
+    assert same_now == now
+    assert hours["t"] == whole["t"][: len(history)]
+    assert [d["name"] for d in hours["days"]] == [whole["days"][0]["name"]]

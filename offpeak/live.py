@@ -45,8 +45,14 @@ def _store_quietly(write) -> None:
 # ── The market: the same for everyone ────────────────────────────────────────
 
 
-def load_prices(engine: Engine | None, start: date, end: date, store: bool = True) -> Prices:
-    """Prices for market days start..end: (table, when loaded, 'database' or 'API')."""
+def load_prices(
+    engine: Engine | None, start: date, end: date, store: bool = True, partial: bool = False
+) -> Prices:
+    """Prices for market days start..end: (table, when loaded, 'database' or 'API').
+
+    The API is asked if any day is missing in the database. With `partial`, the stored days
+    are returned if it then fails or has nothing: one missing day does not hide the others."""
+    stored = None
     first = day_slots(start, MARKET_TZ)[0]
     after = day_slots(end, MARKET_TZ)[-1] + timedelta(minutes=15)
     if engine is not None:
@@ -58,7 +64,15 @@ def load_prices(engine: Engine | None, start: date, end: date, store: bool = Tru
             # history before October 2025 is hourly, so count hours per day, not slots
             if covers_days(stored, start, end, MARKET_TZ):
                 return stored, datetime.now(UTC), "database"
-    fetched = energy_charts.fetch_day_ahead(DEMO_SITE.zone, start, end)
+    try:
+        fetched = energy_charts.fetch_day_ahead(DEMO_SITE.zone, start, end)
+    except Exception as err:
+        if not partial or stored is None or stored.empty:
+            raise
+        print(f"offpeak: only the stored prices, the source is down: {err!r}")
+        return stored, datetime.now(UTC), "database"
+    if partial and fetched.empty and stored is not None and not stored.empty:
+        return stored, datetime.now(UTC), "database"
     if store and engine is not None and not fetched.empty:
         _store_quietly(lambda: db.upsert_prices(engine, fetched, DEMO_SITE.zone))
     return fetched, datetime.now(UTC), "API"
@@ -131,7 +145,11 @@ def price_outlook(
         out = quick_outlook(hourly(longer, MARKET_TZ).set_index("ts")["ct"], MARKET_TZ)
     except ValueError:  # too little history
         return None
-    return history, out
+    # The simple rules copy an earlier day. If that day is missing in the history, they have
+    # nothing to say about the day ahead: leave it out, the pages cannot draw it.
+    complete = out["p50"].notna().groupby(out["day"]).transform("all")
+    out = out[complete].reset_index(drop=True)
+    return None if out.empty else (history, out)
 
 
 # ── A site: its weather, its components, its plan ────────────────────────────
@@ -210,9 +228,20 @@ def saved_machines(engine: Engine | None, role: str, comps) -> tuple[list[dict],
 def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[dict, int] | None:
     """The coming 7 days hour by hour (offpeak/cockpit.py: horizon) and the index of the
     current hour. `outlook` is what price_outlook returned, `week` the site's weather; without
-    it the plan counts no own power and says so in "weather_missing". None if no price of the
-    coming hours is known."""
+    it the plan counts no own power and says so in "weather_missing". None if the price of this
+    hour is not known.
+
+    The plan ends at the first hour without a price: horizon counts in whole days, so after a
+    gap every hour would get the name of an earlier day."""
     history, forecast = outlook
+    now = pd.Timestamp(datetime.now(UTC)).floor("h")
+    expected = pd.date_range(day_slots(market_today(), MARKET_TZ)[0], periods=8 * 24, freq="h")
+    known = history.index.union(pd.DatetimeIndex(forecast["ts"]))
+    gap = expected.difference(known).min()  # NaT if there is none
+    if pd.notna(gap):
+        if gap <= now:
+            return None
+        history, forecast = history[history.index < gap], forecast[forecast["ts"] < gap]
     assets, _ = components.site_model(comps)
     weather_missing = week is None or week.empty
     if weather_missing:
@@ -229,9 +258,7 @@ def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[d
         today=market_today(),
     )
     hours["weather_missing"] = weather_missing
-    now = int(pd.Timestamp(datetime.now(UTC)).floor("h").timestamp())
-    current = next((i for i, t in enumerate(hours["t"]) if t >= now), None)
-    return None if current is None else (hours, current)
+    return hours, hours["t"].index(int(now.timestamp()))
 
 
 def savings_replay(
