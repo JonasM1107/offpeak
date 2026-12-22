@@ -14,7 +14,6 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
 
 from offpeak import db
 from server import api
@@ -66,8 +65,7 @@ def health() -> dict:
     if not url:
         return {"ok": True, "database": "not configured"}
     try:
-        with db.get_engine(url).connect() as conn:
-            conn.execute(text("select 1"))
+        api.connected(url)  # remembered for a minute: anyone may call this address
     except Exception as err:  # wrong password, Supabase paused, no network
         print(f"offpeak: health check cannot reach the database: {err.__class__.__name__}")
         return {"ok": True, "database": "unreachable"}

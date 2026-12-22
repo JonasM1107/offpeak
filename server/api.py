@@ -2,12 +2,12 @@
 
 Two kinds of answers:
 
-- SHARED (/api/prices, /api/outlook): market data, the same for everyone and public anyway.
-  Open, and kept at Vercel's edge, so most visitors never reach this code.
-- OWN (/api/weather, /api/dashboard, /api/savings): about the signed-in role's site. They need
-  a sign-in and are never kept on the way: the edge does not look at cookies, so it would hand
-  one account's answer to the next visitor. (/api/weather is here because it shows how much
-  solar and wind power the site has.)
+- SHARED (/api/prices): market prices, the same for everyone and public anyway. Open, and kept
+  at Vercel's edge, so most visitors never reach this code.
+- OWN (everything else): needs a sign-in and is never kept on the way. The edge does not look
+  at cookies, so it would hand one account's answer to the next visitor. /api/weather,
+  /api/dashboard and /api/savings are about the signed-in role's site. /api/outlook is the same
+  for every account, but it is our own forecast, which the app shows only after signing in.
 
 Nothing here writes to the database (store=False): only the jobs and the Streamlit app do.
 Results are kept in memory (server/cache.py), like the Streamlit app keeps them.
@@ -228,7 +228,7 @@ def _site(role: str, source: str) -> dict:
     }
 
 
-# ── Open market data ─────────────────────────────────────────────────────────
+# ── The market: prices are open, our outlook needs a sign-in ─────────────────
 
 
 @router.get("/prices")
@@ -257,8 +257,9 @@ def get_prices() -> JSONResponse:
 
 
 @router.get("/outlook")
-def get_outlook() -> JSONResponse:
-    """Price outlook page: the days after the published prices, with a likely range."""
+def get_outlook(role: Role) -> JSONResponse:
+    """Price outlook page: the days after the published prices, with a likely range. `role` is
+    not used: asking for it is what makes the sign-in necessary."""
     today = market_today()
     try:
         found = price_outlook(today)
@@ -275,7 +276,7 @@ def get_outlook() -> JSONResponse:
         drivers = None
     payload = page_payload(history, out, MARKET_TZ, drivers)
     payload["credits"] = f"{ENERGY_CHARTS_ATTRIBUTION} · {OPEN_METEO_ATTRIBUTION}"
-    return answer(payload, SHARED)
+    return answer(payload, OWN)
 
 
 # ── The signed-in role's own site ────────────────────────────────────────────

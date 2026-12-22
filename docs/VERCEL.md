@@ -70,17 +70,18 @@ made by the same functions in `offpeak/`.
 | Endpoint | Page | Who may read it | Kept at the edge |
 |---|---|---|---|
 | `/api/prices` | Power | everyone | 5 minutes |
-| `/api/outlook` | Price outlook | everyone | 5 minutes |
+| `/api/outlook` | Price outlook | signed in | never |
 | `/api/weather` | Weather & solar | signed in | never |
 | `/api/dashboard` | Dashboard | signed in | never |
 | `/api/savings?days=30` or `90` | Savings | signed in | never |
 
-**Why two are open and three are not.** Vercel's edge keeps an answer for everybody and does not
-look at cookies. So only what is the same for everyone and holds nothing about a site may be
-kept there: market prices, which are public, and our outlook on them. The other three show a
-site's components, machines and bills. They need a sign-in and say `private, no-store`.
-Weather is one of them because it also shows how much solar and wind power the site has. An
-endpoint that says nothing about keeping gets `private, no-store` too (`server/main.py`).
+**Why only prices are open.** Vercel's edge keeps an answer for everybody and does not look at
+cookies. So only what everyone may see can be kept there: the market prices, which are public
+anyway. Everything else needs a sign-in, as in the Streamlit app, and says `private, no-store`:
+weather, dashboard and savings show a site's solar and wind power, machines and bills, and the
+outlook is our own forecast. An endpoint that says nothing about keeping gets
+`private, no-store` too (`server/main.py`), and a test fails if a new endpoint is open.
+`/api/health` is open as well; it says only whether the database can be reached.
 
 **Who is asking** (`server/session.py`): the cookie `offpeak_session` holds the same signed token
 as today's sign-in. The role, and with it the site, comes only from that token. No endpoint

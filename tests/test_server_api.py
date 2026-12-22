@@ -2,6 +2,7 @@
 be kept, and what happens when a source is down. No network and no shared database: the
 sources are replaced by made-up prices and weather around today."""
 
+import contextlib
 import json
 import math
 from datetime import UTC, datetime, timedelta
@@ -20,8 +21,9 @@ from server.main import app
 TZ = "Europe/Berlin"
 SECRET = "test-secret"
 EMAIL = "test@example.com"
-SHARED = ["/api/prices", "/api/outlook"]
-OWN = ["/api/weather", "/api/dashboard", "/api/savings"]
+SHARED = ["/api/prices"]
+OWN = ["/api/outlook", "/api/weather", "/api/dashboard", "/api/savings"]
+SITE = OWN[1:]  # about one site; the outlook is the same for every account
 
 
 def down(*args, **kwargs):
@@ -167,6 +169,30 @@ def test_answers_nobody_thought_about_are_not_kept():
     assert "no-store" in visitor().get("/api/nothing-here").headers["cache-control"]
 
 
+def test_every_other_address_of_the_api_needs_a_sign_in():
+    """A new endpoint is closed until someone decides, here in the test, that it is open."""
+    open_to_all = {"/api/health", "/api/prices"}
+    paths = {route.path for route in api.router.routes} | {"/api/health"}
+    assert set(SHARED + OWN) | {"/api/health"} == paths
+    for path in paths:
+        assert (visitor().get(path).status_code == 200) == (path in open_to_all), path
+
+
+def test_the_open_health_check_does_not_ask_the_database_every_time(monkeypatch):
+    asked = []
+
+    class Fine:
+        def connect(self):
+            asked.append(1)
+            return contextlib.nullcontext()
+
+    monkeypatch.setattr(db, "database_url", lambda: "postgresql://somewhere/fine")
+    monkeypatch.setattr(db, "get_engine", lambda url: Fine())
+    for _ in range(5):
+        assert visitor().get("/api/health").json()["database"] == "reachable"
+    assert len(asked) == 1
+
+
 # ── What the pages get ───────────────────────────────────────────────────────
 
 
@@ -189,7 +215,7 @@ def test_before_publication_tomorrow_is_null(monkeypatch):
 
 
 def test_the_outlook_covers_the_days_after_the_published_ones():
-    data = visitor().get("/api/outlook").json()
+    data = signed_in().get("/api/outlook").json()
     assert data["forecast"]["t"][0] == data["published"]["t"][-1] + 3600
     assert data["days"][0]["why"] is None  # no weather reason: that source is down here
 
@@ -325,7 +351,7 @@ def test_a_short_failure_does_not_take_the_past_away_for_hours(monkeypatch):
 def test_the_weather_reasons_come_back_soon_after_a_failure(monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(cache, "now", lambda: clock[0])
-    assert visitor().get("/api/outlook").json()["days"][0]["why"] is None
+    assert signed_in().get("/api/outlook").json()["days"][0]["why"] is None
 
     def drivers(start, end, timeout=30):
         ts = pd.date_range(pd.Timestamp(start, tz="UTC"), periods=10 * 24, freq="h")
@@ -333,7 +359,7 @@ def test_the_weather_reasons_come_back_soon_after_a_failure(monkeypatch):
 
     monkeypatch.setattr(price_drivers, "fetch_drivers", drivers)
     clock[0] = 31
-    assert "Strong wind" in visitor().get("/api/outlook").json()["days"][0]["why"]
+    assert "Strong wind" in signed_in().get("/api/outlook").json()["days"][0]["why"]
 
 
 def test_extras_nobody_waits_long_for(monkeypatch):
@@ -346,7 +372,7 @@ def test_extras_nobody_waits_long_for(monkeypatch):
 
     monkeypatch.setattr(price_drivers, "fetch_drivers", slow)
     monkeypatch.setattr(open_meteo, "fetch_solar_check", slow)
-    assert visitor().get("/api/outlook").status_code == 200
+    assert signed_in().get("/api/outlook").status_code == 200
     assert signed_in().get("/api/weather").status_code == 200
     assert waits == [8, 8]
 
@@ -359,10 +385,10 @@ def test_newly_published_prices_replace_the_estimate_at_the_same_time_everywhere
         return fake_prices(zone, start, min(end, market_today()))
 
     monkeypatch.setattr(energy_charts, "fetch_day_ahead", only_today)
-    before = visitor().get("/api/outlook").json()["forecast"]["t"][0]
+    before = signed_in().get("/api/outlook").json()["forecast"]["t"][0]
     monkeypatch.setattr(energy_charts, "fetch_day_ahead", fake_prices)
     clock[0] = 301
-    after = visitor().get("/api/outlook").json()["forecast"]["t"][0]
+    after = signed_in().get("/api/outlook").json()["forecast"]["t"][0]
     assert after > before  # tomorrow is no longer an estimate
 
 
@@ -401,7 +427,7 @@ def test_stored_prices_are_shown_while_the_source_is_down_before_publication(eng
     data = visitor().get("/api/prices")
     assert data.status_code == 200
     assert data.json()["days"][0] is not None and data.json()["days"][1] is None
-    assert visitor().get("/api/outlook").status_code == 200
+    assert signed_in().get("/api/outlook").status_code == 200
     assert signed_in().get("/api/dashboard").status_code == 200
 
 
@@ -416,7 +442,7 @@ def test_a_database_that_is_down_is_asked_once_and_the_page_can_say_so(monkeypat
 
     monkeypatch.setattr(db, "database_url", lambda: "postgresql://nowhere/none")
     monkeypatch.setattr(db, "get_engine", lambda url: Down())
-    for path in OWN:
+    for path in SITE:
         r = signed_in().get(path)
         assert r.status_code == 200
         assert r.json()["site"]["components_from"] == "unavailable", path
