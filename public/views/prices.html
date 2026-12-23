@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<!-- Made by scripts/build_pages.py from app/ui/web/prices.html. Do not edit. -->
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-Z7faR/iMkckniG7E22/mj6x6l1mFIHr+vTusHcV2U04=' 'sha256-fP7tZjNSp7zLBH+hZeqmjT+tKUGQyUN3cZT6nGklx48=' 'sha256-tMv9V5vffpL3eNwrJYo0fSklpy8KQc1yHbM2ly/q1u4='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/assets/fonts.css">
+<link rel="stylesheet" href="/views/kit.css">
+<script src="/assets/vendor/echarts-5.5.0/echarts.min.js"></script>
+<script src="/views/kit.js"></script>
+<style>
+  #hero { height: 340px; }
+  #heat, #typical { height: 290px; }
+  .legend-inline { display: flex; gap: 14px; font-size: 11.5px; color: var(--muted); align-items: center; }
+  .legend-inline i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+  .legend-inline i.line { height: 2px; border-radius: 2px; vertical-align: 3px; width: 14px; }
+  .win { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: baseline; padding: 12px 2px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+  .win:last-child { border-bottom: 0; }
+  .win b { background: var(--accent-soft); color: var(--accent-ink); border-radius: 999px; padding: 3px 10px; font-size: 13px; }
+  .win.avoid b { background: var(--card2); color: var(--ink); }
+  .win small { color: var(--muted); font-size: 12px; min-width: 52px; text-align: right; }
+  .seg button[disabled] { opacity: .45; cursor: default; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="row c21 reveal" id="today-row">
+    <div class="card">
+      <div class="head">
+        <div><h3 id="day-title">Today</h3><div class="sub" id="day-sub"></div></div>
+        <div class="seg" id="daysel"></div>
+      </div>
+      <div id="slots" class="chart" style="height:260px"></div>
+    </div>
+    <div class="card">
+      <div class="head"><div><h3>Best time for a job</h3><div class="sub">Cheapest block by job length, spot price</div></div></div>
+      <div id="windows"></div>
+    </div>
+  </div>
+
+  <div class="bar reveal">
+    <div class="seg" id="period"></div>
+    <span class="range" id="range"></span>
+  </div>
+
+  <div class="row k4 reveal" id="kpis"></div>
+
+  <div class="card reveal">
+    <div class="head">
+      <div><h3>Daily price range</h3><div class="sub">Band from the cheapest to the dearest hour of each day, line = daily average. Drag or scroll to zoom: every panel below follows.</div></div>
+      <div style="display:flex;gap:10px;align-items:center">
+        <div class="legend-inline"><span><i style="background:var(--accent-mid)"></i>Daily range</span><span><i class="line" style="background:var(--accent)"></i>Average</span></div>
+        <button class="ghost" id="reset" hidden></button>
+      </div>
+    </div>
+    <div id="hero" class="chart"></div>
+  </div>
+
+  <div class="row c2 reveal">
+    <div class="card">
+      <div class="head"><div><h3>When is power cheap?</h3><div class="sub">Average price by weekday and hour, German time</div></div></div>
+      <div id="heat" class="chart"></div>
+      <p class="insight" id="heat-text"></p>
+    </div>
+    <div class="card">
+      <div class="head"><div><h3>Typical day</h3><div class="sub">Average price per hour, workdays against weekends</div></div>
+        <div class="legend-inline"><span><i class="line" style="background:var(--accent)"></i>Mon–Fri</span><span><i class="line" style="background:var(--wind)"></i>Sat–Sun</span></div></div>
+      <div id="typical" class="chart"></div>
+      <p class="insight" id="typical-text"></p>
+    </div>
+  </div>
+
+  <p class="insight" style="margin:0;font-size:11.5px" id="foot"></p>
+</div>
+
+<script>
+let drawn = false;  // a small mistake later on must not take a drawn page away
+addEventListener('load', () => { drawn = true; });
+// e.error is only there for a real mistake in a script, not for the browser's harmless remarks
+// (about a ResizeObserver, for example)
+addEventListener('error', e => {
+  if (e.error && !drawn && parent.viewFailed) parent.viewFailed();
+});
+window.OFFPEAK = parent.offpeakData;
+if (parent === window) location.replace('/');  // opened on its own: there is no data here
+</script>
+<script>
+// ── Today & tomorrow: every published slot, the best blocks for a job ──────
+(() => {
+  const DT = window.OFFPEAK.days.filter(Boolean);
+  if (!DT.length) { document.getElementById('today-row').hidden = true; return; }
+  let pick = 0;
+  const hhmm = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit' });
+  const names = ['Today', 'Tomorrow'];
+  const sel = document.getElementById('daysel');
+  sel.innerHTML = window.OFFPEAK.days.map((d, i) => `<button data-i="${i}" ${d ? '' : 'disabled title="Published around 13:00"'}>${names[i]}</button>`).join('');
+  sel.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { if (!b.disabled) { pick = +b.dataset.i; draw(); } }));
+  const chart = OP.chart(document.getElementById('slots'), c => {
+    const B = OP.base(c), d = window.OFFPEAK.days[pick], w = d.windows[2], pk = d.peak;
+    const inW = t => w && t >= w.start_t && t < w.end_t, inP = t => pk && t >= pk.start_t && t < pk.end_t;
+    return { ...B, grid: { left: 44, right: 12, top: 14, bottom: 28 },
+      tooltip: { ...B.tooltip, trigger: 'axis', formatter: ps => `<b>${hhmm.format(d.t[ps[0].dataIndex] * 1000)}</b><br>${OP.nf(d.ct[ps[0].dataIndex])} ct/kWh` },
+      xAxis: { type: 'category', data: d.t.map(t => hhmm.format(t * 1000)), ...B.axis, axisLabel: { ...B.axis.axisLabel, interval: d.minutes === 15 ? 11 : 2 } },
+      yAxis: { type: 'value', ...B.axis, axisLabel: { ...B.axis.axisLabel, formatter: '{value} ct' } },
+      series: [{ type: 'bar', barWidth: '72%', data: d.ct.map((v, i) => ({ value: v, itemStyle: { color: inW(d.t[i]) ? c.accent : inP(d.t[i]) ? c.dark : c.grey, borderRadius: [3, 3, 0, 0] } })),
+        markLine: { silent: true, symbol: 'none', lineStyle: { color: c.muted, type: [4, 3] }, label: { formatter: 'avg', color: c.muted, fontSize: 10 }, data: [{ yAxis: d.avg_ct }] } }] };
+  });
+  function draw() {
+    const d = window.OFFPEAK.days[pick];
+    sel.querySelectorAll('button').forEach(b => b.classList.toggle('on', +b.dataset.i === pick));
+    document.getElementById('day-title').textContent = `${names[pick]}, ${d.name}`;
+    document.getElementById('day-sub').textContent = `${d.minutes}-minute spot prices, average ${OP.nf(d.avg_ct)} ct/kWh. Orange = cheapest 3 hours, dark = dearest 3 hours.`;
+    const row = (label, w, cls = '') => w ? `<div class="win ${cls}"><span>${label}</span><b>${w.start}–${w.end}</b><small>${OP.nf(w.ct)} ct</small></div>` : '';
+    document.getElementById('windows').innerHTML = d.windows.map(w => row(`${w.hours}-hour job`, w)).join('') + row('Avoid', d.peak, 'avoid');
+    chart.update();
+  }
+  if (window.OFFPEAK.days[1]) pick = 1;  // tomorrow, once published, is what can still be planned
+  draw();
+})();
+</script>
+<script>
+// Hourly spot prices come from Python (offpeak/analysis.py: hourly_payload). This page only
+// summarises the hours inside the chosen window and draws them.
+const D = window.OFFPEAK, P = D.prices, N = P.t.length;
+const WD = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const { nf, pad } = OP;
+const dayDate = d => new Date(Date.UTC(Math.floor(d / 10000), Math.floor(d / 100) % 100 - 1, d % 100));
+const dayLabel = d => `${d % 100} ${MONTHS[Math.floor(d / 100) % 100 - 1]} ${Math.floor(d / 10000)}`;
+const dayShort = d => `${WD[(dayDate(d).getUTCDay() + 6) % 7]} ${d % 100} ${MONTHS[Math.floor(d / 100) % 100 - 1]}`;
+
+// ── Daily aggregates for the timeline ──────────────────────────────────────
+const days = [];
+for (let i = 0; i < N; i++) {
+  const d = P.day[i];
+  let cur = days[days.length - 1];
+  if (!cur || cur.day !== d) { cur = { day: d, first: i, last: i, min: Infinity, max: -Infinity, sum: 0, n: 0 }; days.push(cur); }
+  cur.last = i; cur.min = Math.min(cur.min, P.ct[i]); cur.max = Math.max(cur.max, P.ct[i]); cur.sum += P.ct[i]; cur.n++;
+}
+days.forEach(d => { d.mean = d.sum / d.n; d.ms = dayDate(d.day).getTime(); });
+
+// ── Window state: indices into `days` ──────────────────────────────────────
+const PERIODS = [['30 days', 30], ['90 days', 90], ['1 year', 365], ['2 years', 730]];
+let period = 30, win = [Math.max(0, days.length - 30), days.length - 1];
+const periodStart = () => Math.max(0, days.length - period);
+
+function stats(a, b) {
+  const i0 = days[a].first, i1 = days[b].last;
+  let sum = 0, n = 0, neg = 0;
+  const heat = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => [0, 0]));
+  const wk = Array.from({ length: 24 }, () => [0, 0]), we = Array.from({ length: 24 }, () => [0, 0]);
+  for (let i = i0; i <= i1; i++) {
+    const v = P.ct[i], h = P.hour[i], w = P.wd[i];
+    sum += v; n++; if (v < 0) neg++;
+    heat[w][h][0] += v; heat[w][h][1]++;
+    (w >= 5 ? we : wk)[h][0] += v; (w >= 5 ? we : wk)[h][1]++;
+  }
+  const span = days.slice(a, b + 1);
+  const spread = span.reduce((s, d) => s + d.max - d.min, 0) / span.length;
+  let best = null;
+  heat.forEach((row, w) => row.forEach(([s, c], h) => { if (c && (!best || s / c < best.v)) best = { w, h, v: s / c }; }));
+  return { mean: sum / n, n, neg, spread, heat, best,
+    wk: wk.map(([s, c]) => (c ? s / c : null)), we: we.map(([s, c]) => (c ? s / c : null)), span };
+}
+function previousMean(a, b) {
+  const len = b - a + 1, pa = a - len;
+  if (pa < 0) return null;
+  let s = 0, n = 0;
+  for (let i = days[pa].first; i <= days[a - 1].last; i++) { s += P.ct[i]; n++; }
+  return s / n;
+}
+
+// ── Toolbar ────────────────────────────────────────────────────────────────
+const periodEl = document.getElementById('period');
+PERIODS.forEach(([label, n]) => {
+  const b = document.createElement('button'); b.textContent = label; b.dataset.n = n;
+  b.disabled = n > days.length + 5 && n !== 30;
+  if (b.disabled) b.style.opacity = .4;
+  b.addEventListener('click', () => { period = n; setWindow(periodStart(), days.length - 1, true); });
+  periodEl.appendChild(b);
+});
+const resetBtn = document.getElementById('reset');
+resetBtn.innerHTML = `${OP.resetIcon}Reset zoom`;
+resetBtn.addEventListener('click', () => setWindow(periodStart(), days.length - 1, true));
+
+// ── Charts ─────────────────────────────────────────────────────────────────
+const hero = OP.chart(document.getElementById('hero'), c => {
+  const B = OP.base(c);
+  return {
+    ...B,
+    grid: { left: 44, right: 18, top: 14, bottom: 64 },
+    tooltip: { ...B.tooltip, trigger: 'axis', formatter: ps => {
+      const d = days[ps[0].dataIndex];
+      return `<b>${dayShort(d.day)}</b><br>average <b>${nf(d.mean)} ct</b><br><span style="color:${c.muted}">${nf(d.min)} – ${nf(d.max)} ct/kWh</span>`;
+    } },
+    xAxis: { type: 'time', ...B.axis, splitLine: { show: false } },
+    yAxis: { type: 'value', scale: true, ...B.axis, axisLabel: { ...B.axis.axisLabel, formatter: '{value} ct' } },
+    dataZoom: [
+      { type: 'inside', filterMode: 'filter', zoomOnMouseWheel: true, moveOnMouseMove: true },
+      { type: 'slider', filterMode: 'filter', height: 26, bottom: 12, borderColor: 'transparent', backgroundColor: c.card2,
+        fillerColor: c.accentSoft, handleStyle: { color: c.accent, borderColor: c.accent },
+        moveHandleStyle: { color: c.accentMid }, dataBackground: { lineStyle: { color: c.grey }, areaStyle: { color: c.accentSoft } },
+        selectedDataBackground: { lineStyle: { color: c.accent }, areaStyle: { color: c.accentMid } },
+        textStyle: { color: c.muted, fontSize: 10 }, labelFormatter: v => { const d = new Date(v); return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`; } },
+    ],
+    series: [
+      { type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, data: days.map(d => [d.ms, d.min]), silent: true },
+      { type: 'line', stack: 'band', symbol: 'none', lineStyle: { opacity: 0 }, areaStyle: { color: c.accentMid, opacity: .55 },
+        data: days.map(d => [d.ms, d.max - d.min]), silent: true },
+      { type: 'line', symbol: 'circle', symbolSize: 4, showSymbol: false, smooth: .25, sampling: 'lttb',
+        lineStyle: { color: c.accent, width: 2 }, itemStyle: { color: c.accent }, data: days.map(d => [d.ms, d.mean]),
+        markLine: { silent: true, symbol: 'none', label: { show: false }, lineStyle: { color: c.muted, type: [2, 3] }, data: [{ yAxis: 0 }] } },
+    ],
+  };
+});
+let syncing = false, pending = 0;
+hero.onDraw.push(inst => {
+  inst.on('datazoom', () => {
+    if (syncing) return;
+    const z = inst.getOption().dataZoom[0];
+    const a = days.findIndex(d => d.ms >= z.startValue), bIdx = days.findLastIndex(d => d.ms <= z.endValue);
+    if (a >= 0 && bIdx >= a && (a !== win[0] || bIdx !== win[1])) {
+      cancelAnimationFrame(pending);
+      pending = requestAnimationFrame(() => setWindow(a, bIdx, false));
+    }
+  });
+  zoomHero();
+});
+function zoomHero() {
+  if (!hero.inst) return;
+  syncing = true;
+  hero.inst.dispatchAction({ type: 'dataZoom', startValue: days[win[0]].ms, endValue: days[win[1]].ms });
+  syncing = false;
+}
+
+let S = stats(win[0], win[1]);
+const heat = OP.chart(document.getElementById('heat'), c => {
+  const B = OP.base(c);
+  const data = [];
+  S.heat.forEach((row, w) => row.forEach(([s, n], h) => data.push([h, w, n ? +(s / n).toFixed(2) : null])));
+  const vals = data.map(d => d[2]).filter(v => v != null);
+  return {
+    ...B,
+    grid: { left: 40, right: 12, top: 6, bottom: 40 },
+    tooltip: { ...B.tooltip, formatter: p => `${WD[p.value[1]]} ${pad(p.value[0])}:00<br><b>${nf(p.value[2])} ct/kWh</b>` },
+    xAxis: { type: 'category', data: [...Array(24).keys()].map(pad), ...B.axis, splitLine: { show: false }, axisLabel: { ...B.axis.axisLabel, interval: 2 } },
+    yAxis: { type: 'category', data: WD, inverse: true, ...B.axis, splitLine: { show: false } },
+    visualMap: { min: Math.min(...vals), max: Math.max(...vals), calculable: false, orient: 'horizontal', left: 'center', bottom: 0,
+      itemWidth: 10, itemHeight: 140, text: ['dear', 'cheap'], textStyle: { color: c.muted, fontSize: 11 },
+      inRange: { color: [c.card2, c.accentMid, c.accent] } },
+    series: [{ type: 'heatmap', data, itemStyle: { borderColor: c.card, borderWidth: 2, borderRadius: 4 },
+      emphasis: { itemStyle: { borderColor: c.ink, borderWidth: 1.5 } } }],
+  };
+});
+const typical = OP.chart(document.getElementById('typical'), c => {
+  const B = OP.base(c);
+  const wk = S.wk, we = S.we;
+  // cheapest 3 hours in a row on workdays
+  let bestStart = 0, bestAvg = Infinity;
+  for (let h = 0; h <= 21; h++) { const v = (wk[h] + wk[h + 1] + wk[h + 2]) / 3; if (v < bestAvg) { bestAvg = v; bestStart = h; } }
+  return {
+    ...B,
+    grid: { left: 44, right: 14, top: 14, bottom: 28 },
+    tooltip: { ...B.tooltip, trigger: 'axis', valueFormatter: v => `${nf(v)} ct/kWh` },
+    xAxis: { type: 'category', boundaryGap: false, data: [...Array(24).keys()].map(h => `${pad(h)}:00`), ...B.axis, splitLine: { show: false }, axisLabel: { ...B.axis.axisLabel, interval: 3 } },
+    yAxis: { type: 'value', scale: true, ...B.axis, axisLabel: { ...B.axis.axisLabel, formatter: '{value} ct' } },
+    series: [
+      { name: 'Mon–Fri', type: 'line', smooth: .35, symbol: 'none', data: wk, lineStyle: { color: c.accent, width: 2.4 },
+        areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: c.accentSoft }, { offset: 1, color: 'rgba(0,0,0,0)' }]) },
+        markArea: { silent: true, itemStyle: { color: c.accentSoft }, label: { show: true, position: 'insideTop', color: c.accent, fontSize: 11, fontWeight: 600, formatter: 'cheapest 3 h' },
+          data: [[{ xAxis: `${pad(bestStart)}:00` }, { xAxis: `${pad(bestStart + 3 > 23 ? 23 : bestStart + 3)}:00` }]] } },
+      { name: 'Sat–Sun', type: 'line', smooth: .35, symbol: 'none', data: we, lineStyle: { color: c.wind, width: 2, type: [6, 4] } },
+    ],
+  };
+});
+// ── Text and tiles ─────────────────────────────────────────────────────────
+function tile(label, value, unit, note, cls = '') {
+  return `<div class="tile ${cls}"><p>${label}</p><div class="v">${value}${unit ? `<small>${unit}</small>` : ''}</div><div class="n">${note}</div></div>`;
+}
+function render() {
+  S = stats(win[0], win[1]);
+  const prev = previousMean(win[0], win[1]);
+  const delta = prev == null ? '' : `${S.mean >= prev ? '▲' : '▼'} ${nf(Math.abs(S.mean - prev))} ct vs the ${S.span.length} days before`;
+  document.getElementById('kpis').innerHTML = [
+    tile('Average spot price', nf(S.mean), 'ct/kWh', delta || `${S.span.length} days`),
+    tile('Average daily spread', nf(S.spread), 'ct/kWh', 'what moving a load can save per kWh', 'hero'),
+    tile('Cheapest hour of the week', `${WD[S.best.w]} ${pad(S.best.h)}:00`, '', `on average ${nf(S.best.v)} ct/kWh`),
+    tile('Hours below zero', S.neg, 'h', `${nf(S.neg / S.n * 100)} % of all hours: paid to use power`),
+  ].join('');
+  document.getElementById('range').innerHTML = `<b>${dayLabel(S.span[0].day)} – ${dayLabel(S.span[S.span.length - 1].day)}</b> · ${S.span.length} days`;
+  document.querySelectorAll('#period button').forEach(b => b.classList.toggle('on', +b.dataset.n === period && win[0] === periodStart() && win[1] === days.length - 1));
+  resetBtn.hidden = win[0] === periodStart() && win[1] === days.length - 1;
+
+  const wk = S.wk.filter(v => v != null);
+  const lowH = S.wk.indexOf(Math.min(...wk)), highH = S.wk.indexOf(Math.max(...wk));
+  document.getElementById('heat-text').innerHTML = `Cheapest on average: <b>${WD[S.best.w]} ${pad(S.best.h)}:00</b> (${nf(S.best.v)} ct). Light cells are the hours to plan flexible loads into.`;
+  document.getElementById('typical-text').innerHTML = `On workdays power is cheapest around <b>${pad(lowH)}:00</b> and dearest around <b>${pad(highH)}:00</b>, a difference of ${nf(Math.max(...wk) - Math.min(...wk))} ct/kWh.`;
+  [heat, typical].forEach(ch => ch.update());
+}
+function setWindow(a, b, moveHero) {
+  win = [a, b];
+  if (moveHero) zoomHero();
+  render();
+}
+
+document.getElementById('foot').textContent = `Day-ahead spot prices DE-LU without fees or taxes. Before 1 Oct 2025 the auction was hourly, since then every 15 minutes; all panels use hourly averages. Data: Energy-Charts / Bundesnetzagentur | SMARD.de, CC BY 4.0.`;
+OP.start();
+render();
+zoomHero();
+</script>
+</body>
+</html>

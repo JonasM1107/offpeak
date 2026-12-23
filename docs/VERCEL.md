@@ -22,8 +22,8 @@ logic in `offpeak/` stays as it is.
 |---|---|---|
 | 0 | Dependencies split, API skeleton, Vercel settings, size check | done |
 | 1 | Read-only API: prices, outlook, weather, dashboard, savings; edge caching | done |
-| 2 | Pages: landing page, sign-in, dashboard, Power, Weather, Outlook | next |
-| 3 | Writing: sign-in, site editor, cockpit, My data uploads (through Supabase Storage) | |
+| 2 | Pages: landing page, sign-in, dashboard, Power, Weather, Outlook | done |
+| 3 | Writing: site editor, cockpit, My data uploads (through Supabase Storage); the pages Savings, Settings and Account | next |
 | 4 | Ollie (streamed) and the 3D site view | |
 | 5 | API tests replace the Streamlit AppTests; both apps run side by side; then switch over | |
 
@@ -84,9 +84,8 @@ outlook is our own forecast. An endpoint that says nothing about keeping gets
 `/api/health` is open as well; it says only whether the database can be reached.
 
 **Who is asking** (`server/session.py`): the cookie `offpeak_session` holds the same signed token
-as today's sign-in. The role, and with it the site, comes only from that token. No endpoint
-sets the cookie yet: that is the sign-in in phase 2, and it must set `HttpOnly`, `Secure` and
-`SameSite=Lax`.
+as today's sign-in. The role, and with it the site, comes only from that token. Signing in sets
+the cookie (phase 2 below).
 
 **Edge caching.** `s-maxage=300, stale-while-revalidate=300, stale-if-error=21600`: fresh for 5
 minutes, then the old answer once more while a new one is fetched, and for up to 6 hours if we
@@ -122,7 +121,7 @@ jobs) is unchanged. Tried with PgBouncer in transaction mode on a local Postgres
 setting 33 of 300 transactions that end with a commit failed, with it none. Reads did not fail
 either way, so this matters most for writing (phase 3). Take the address from Supabase → Connect → Transaction pooler.
 
-**What the pages must know (phase 2):**
+**What the pages must know:**
 
 - The dashboard answer has no 30-day saving (`saved` is null): the replay takes seconds, and
   Vercel may pause a function once it has answered, so it cannot go on in the background. The
@@ -144,6 +143,74 @@ home's numbers are a simulated example, and the page must say so. The dashboard 
 as `saved_measured`, and plans with the consumption learned from the measurements. A business
 never gets a home's measurements: they are read only for the role in the signed token.
 
+## Phase 2: the pages
+
+| Address | What | Data |
+|---|---|---|
+| `/` | landing page | none |
+| `/login/` | sign-in: role, then email and password | `/api/me`, `/api/sign-in` |
+| `/dashboard/`, `/power/`, `/weather/`, `/outlook/` | the app | `/api/me` and the page's endpoint |
+
+**One source for each view.** The charts are the same files as in the Streamlit app
+(`app/ui/web/`). `scripts/build_pages.py` turns them into `public/index.html` and `public/views/`
+and copies `app/static/` to `public/static/`. After a change there, run
+
+```bash
+uv run python scripts/build_pages.py
+```
+
+and commit the result; a test fails if it was forgotten. The result is in the repository, so
+deploying needs no build step and what is reviewed is what goes live. When Streamlit goes
+(phase 5), the views move to `public/` for good and the script goes too.
+
+**How a page works.** `public/dashboard/index.html` and its three sisters are an empty frame.
+`public/assets/app.js` asks `/api/me` who is signed in (nobody: off to `/login/`), draws the menu
+and the heading, fetches the page's data and puts the view into an iframe, as Streamlit does.
+So the views did not have to change. The files are public, like everything in this repository;
+they hold no data. What is protected is the API.
+
+**The sign-in** (`server/signin.py`) has the rules of the Streamlit app: the team's emails, the
+shared password, one role per account. What was decided for the new one:
+
+| Danger | What we do |
+|---|---|
+| A script in a page steals the token | The cookie is `HttpOnly`: no script can read it. No answer contains it |
+| Somebody listens in | `Secure`: only sent over https (and on `http://localhost`, except in Safari) |
+| Another website uses a visitor's sign-in | `SameSite=Lax`, and requests that the browser marks as coming from elsewhere are refused (`Sec-Fetch-Site`; for old browsers: only JSON is accepted) |
+| Guessing the password | 5 wrong tries pause an email for 5 minutes. Many copies of the API can run at once, so the count is in the database (migration 008), and a try is counted before it is checked |
+| Finding out who has an account | A wrong email and a wrong password get the same answer and take as long |
+| A link that leads to another site after the sign-in | `?next=` accepts only our own four pages |
+| A script smuggled into a page, for example as a machine's name | Names are shown as text; and each page tells the browser which scripts are ours (Content-Security-Policy), so another one would not run |
+| Our pages inside a foreign page | Refused (`X-Frame-Options`, `frame-ancestors` in `vercel.json`) |
+
+If the database is down, nobody can sign in (503): the role decides whose data is shown, and it
+cannot be checked then. Whoever is signed in already stays signed in. Limits we know: signing out
+removes the cookie from this browser, but a copy of the token would work until its 24 hours are
+over (all of them stop at once if `OFFPEAK_AUTH_SECRET` is changed); whoever knows a team email
+can keep its sign-in paused with wrong passwords; and the pause is per email, so somebody sending
+masses of made-up emails is not stopped by us and can slow the sign-in down. Against that helps
+a rate limit in Vercel's firewall for `/api/sign-in`, set in the project, not in the code.
+
+**Migration 008 must be run in Supabase** (SQL Editor, `db/migrations/008_login_attempts.sql`).
+Until then the sign-in works, but every copy of the API counts wrong tries for itself.
+
+**Nothing comes from other servers.** Fonts and ECharts are in `public/assets/vendor/`, so no
+outage elsewhere breaks a page and no visitor's address is passed on to Google.
+
+**The pages say what the numbers are.** While the database is down, a notice says that example
+values are shown; if only the measurements cannot be read, it says just that. A home without measurements reads "Example: simulated, not measured" at its
+30-day saving; one with measurements reads which days were measured. The Power page asks for
+`/api/prices?day=<today>`: the API ignores `day`, but Vercel keeps one answer per address, so
+yesterday's is never shown as today's. If the answer is for another day after all, a notice
+names that day.
+
+**What differs from the Streamlit app for now:**
+
+- Pages that have not moved (site view, savings, cockpit, components, My data, settings) are in
+  the menu with an arrow and open in the Streamlit app, which has a sign-in of its own.
+- A home's consumption forecast is missing on the dashboard: it has no endpoint yet.
+- Ollie comes in phase 4.
+
 ## Setting up the Vercel project (once)
 
 1. vercel.com → Add New → Project → import `JonasM1107/offpeak`. Framework preset: FastAPI (or
@@ -154,8 +221,8 @@ never gets a home's measurements: they are read only for the role in the signed 
    `OFFPEAK_EDITORS`, `OFFPEAK_PASSWORD_HASH`, `OFFPEAK_AUTH_SECRET`, `ANTHROPIC_API_KEY`).
    Values from the team password manager, never in the repository. `DATABASE_URL` is the
    exception: here it is the transaction pooler's address (port 6543), not the session pooler's.
-3. Deploy. `https://<project>.vercel.app/` shows the placeholder page; it reads
-   `/api/health` and says whether the database is reachable.
+3. Deploy. `https://<project>.vercel.app/` shows the landing page, and `/api/health` says whether
+   the database is reachable.
 
 Locally: `uv run uvicorn server.main:app --reload`, then http://localhost:8000.
 

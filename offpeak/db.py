@@ -8,7 +8,7 @@ Every write is an upsert: running a job twice never creates duplicate rows.
 import json
 import math
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cache
 
 import pandas as pd
@@ -347,6 +347,40 @@ def claim_role(engine: Engine, email: str, role: str) -> str:
     with engine.begin() as conn:
         conn.execute(query, {"email": email, "role": role})
     return read_role(engine, email)
+
+
+# ── Wrong logins, counted for every copy of the web API together ─────────────
+
+
+def take_login_try(engine: Engine, key: str, limit: int, pause: timedelta) -> int | None:
+    """Use up one try for `key` (offpeak/auth.py: attempt_key) and return its number, or None
+    if `limit` tries were already used within `pause`. The try is stored before the password
+    is checked, and the lock lets only one request per key in at a time: otherwise a hundred
+    guesses sent at the same moment would all be counted as the first."""
+    with engine.begin() as conn:  # the lock is released at the end of this transaction
+        conn.execute(text("select pg_advisory_xact_lock(hashtext(:key))"), {"key": key})
+        conn.execute(
+            text("delete from login_attempts where at < clock_timestamp() - :pause"),
+            {"pause": pause},
+        )
+        used = conn.execute(
+            text("select count(*) from login_attempts where email_key = :key"), {"key": key}
+        ).scalar()
+        if used >= limit:
+            return None
+        return conn.execute(
+            text(
+                "insert into login_attempts (email_key, at) values (:key, clock_timestamp())"
+                " returning id"
+            ),
+            {"key": key},
+        ).scalar()
+
+
+def give_back_login_try(engine: Engine, number: int) -> None:
+    """The password was right: that try does not count."""
+    with engine.begin() as conn:
+        conn.execute(text("delete from login_attempts where id = :id"), {"id": number})
 
 
 # ── Weather drivers for the price model ─────────────────────────────────────

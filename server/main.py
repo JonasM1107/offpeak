@@ -10,13 +10,14 @@ Run it locally:  uv run uvicorn server.main:app --reload   (then open http://loc
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
-from fastapi.exceptions import HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException  # also covers addresses that do not exist
 
 from offpeak import db
-from server import api
+from server import api, signin
 
 load_dotenv()  # locally the settings are in .env; on Vercel they are real ones already
 
@@ -28,6 +29,7 @@ app = FastAPI(
     openapi_url=None,
 )
 app.include_router(api.router)
+app.include_router(signin.router)
 
 
 @app.middleware("http")
@@ -40,10 +42,43 @@ async def private_unless_said_otherwise(request: Request, call_next):
     return response
 
 
+# Written here and not in public/: on Vercel that folder is only on the CDN, and an address the
+# CDN does not know ends up in this app.
+NO_SUCH_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page not found · offpeak</title>
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/fonts.css">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body class="alone">
+<main><div class="message">
+  <h2>This page does not exist</h2>
+  <p>The address may be old or mistyped.</p>
+  <a class="button" href="/">To the homepage</a>
+</div></main>
+</body>
+</html>
+"""
+
+
 @app.exception_handler(HTTPException)
-def say_what_is_wrong(request: Request, err: HTTPException) -> JSONResponse:
-    """Errors we raise ourselves (not signed in, source down, wrong period), as {"error"}."""
-    return JSONResponse({"error": err.detail}, err.status_code)
+def say_what_is_wrong(request: Request, err: HTTPException) -> Response:
+    """Errors we raise ourselves (not signed in, source down, wrong password), and addresses
+    that do not exist: {"error"} from the API, a page everywhere else."""
+    if err.status_code == 404 and not request.url.path.startswith("/api/"):
+        return HTMLResponse(NO_SUCH_PAGE, 404)
+    return JSONResponse({"error": err.detail}, err.status_code, headers=err.headers)
+
+
+@app.exception_handler(RequestValidationError)
+def not_understood(request: Request, err: RequestValidationError) -> JSONResponse:
+    """A request with missing or wrong fields. FastAPI's own answer would repeat what was sent,
+    and at the sign-in that is a password; so only a sentence."""
+    return JSONResponse({"error": "Please check what you entered."}, 422)
 
 
 @app.exception_handler(Exception)

@@ -43,9 +43,9 @@ def test_health_with_a_real_database(monkeypatch):
     assert client.get("/api/health").json()["database"] == "reachable"
 
 
-def test_the_placeholder_page_is_served_and_unknown_api_paths_are_404():
+def test_the_landing_page_is_served_and_unknown_api_paths_are_404():
     page = client.get("/")
-    assert page.status_code == 200 and "offpeak" in page.text and "/api/health" in page.text
+    assert page.status_code == 200 and "Peak prices" in page.text
     assert client.get("/api/nothing-here").status_code == 404
 
 

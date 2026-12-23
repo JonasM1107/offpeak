@@ -83,7 +83,7 @@ uv sync --group streamlit
 uv run streamlit run app/main.py
 ```
 
-The app is moving from Streamlit to Vercel (`docs/VERCEL.md`). The new API runs locally with `uv run uvicorn server.main:app --reload` (http://localhost:8000).
+The app is moving from Streamlit to Vercel (`docs/VERCEL.md`). The new pages and their API run locally with `uv run uvicorn server.main:app --reload` (http://localhost:8000). After a change in `app/ui/web/` or `app/static/`, run `uv run python scripts/build_pages.py` and commit the result.
 
 It opens in the browser at http://localhost:8501 with the landing page. Without a database the app still works: it calls the public APIs directly and uses a demo site and demo home.
 

@@ -19,6 +19,7 @@ Student final project for Introduction to Programming, Nova SBE. Three people: J
 - Tests: `uv run pytest`
 - Lint and format: `uv run ruff check --fix` and `uv run ruff format`
 - App: `uv run streamlit run app/main.py`
+- After a change in `app/ui/web/` or `app/static/`: `uv run python scripts/build_pages.py` and commit what it writes to `public/` (docs/VERCEL.md, phase 2)
 
 ## Where code goes
 

@@ -225,6 +225,14 @@ def test_prices_have_two_years_and_the_published_days():
     assert tomorrow["name"] != today["name"]
 
 
+def test_the_power_page_may_put_the_day_into_the_address():
+    """It does so to never get yesterday's kept answer; for us the day changes nothing."""
+    plain = visitor().get("/api/prices")
+    for day in (str(market_today()), "2020-01-01", "nonsense"):
+        dated = visitor().get("/api/prices", params={"day": day})
+        assert dated.status_code == 200 and dated.json() == plain.json()
+
+
 def test_before_publication_tomorrow_is_null(monkeypatch):
     def only_today(zone, start, end):
         return fake_prices(zone, start, min(end, market_today()))

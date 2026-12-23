@@ -1475,9 +1475,12 @@
       a.addEventListener('click', e => {
         let button = null;
         try { button = window.parent !== window && window.parent.document.querySelector('.st-key-landing_login button'); } catch (err) { /* not inside the app */ }
-        if (!button) return;
+        // On Vercel this is a page of its own and the sign-in is another page of the same site.
+        const own = !button && a.origin === location.origin && !(e.ctrlKey || e.metaKey || e.shiftKey);
+        if (!button && !own) return;
+        const go = button ? () => button.click() : () => { location.href = a.href; };
         e.preventDefault();
-        if (calm || !field) { button.click(); return; }
+        if (calm || !field) { go(); return; }
         const [x, y] = coreAt(innerWidth, innerHeight);
         surge = 2.5;
         field.coreX = x; field.coreY = y;
@@ -1489,9 +1492,11 @@
           if (p < 1) requestAnimationFrame(draw);
         })(t0);
         setTimeout(() => core(x, y), 430);
-        setTimeout(() => button.click(), 600);   // the app builds the sign-in while the core glows
+        setTimeout(go, 600);   // the app builds the sign-in while the core glows
       });
     });
+    // back from the sign-in page: browsers bring a page back as it was left, here dissolved
+    addEventListener('pageshow', e => { if (e.persisted && document.body.classList.contains('leaving')) location.reload(); });
   }
 
   // Where the core sits: the middle of the sign-in card (centred, 12 % of the height + 80 px
@@ -1525,7 +1530,8 @@
     const p = doc.createElement('div');
     p.id = 'op-portal'; p.setAttribute('aria-hidden', 'true');
     // once the sign-in page has faded it out, it removes itself (this frame is gone by then)
-    p.setAttribute('onanimationend', "if (event.animationName === 'op-portal-out') this.remove()");
+    // (only needed inside the app: on Vercel the browser leaves this page with everything on it)
+    if (window.parent !== window) p.setAttribute('onanimationend', "if (event.animationName === 'op-portal-out') this.remove()");
     p.style.setProperty('--x', x + 'px'); p.style.setProperty('--y', y + 'px');
     p.innerHTML = `<style>${CORE_CSS}</style><i class="ring"></i><i class="ring r2"></i><i class="ring r3"></i><i class="orb"></i>`;
     doc.body.appendChild(p);

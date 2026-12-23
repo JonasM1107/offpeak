@@ -9,7 +9,8 @@ Two kinds of answers:
   /api/dashboard and /api/savings are about the signed-in role's site. /api/outlook is the same
   for every account, but it is our own forecast, which the app shows only after signing in.
 
-Nothing here writes to the database (store=False): only the jobs and the Streamlit app do.
+Nothing here writes to the database (store=False): only the jobs, the Streamlit app and the
+sign-in (server/signin.py) do.
 Results are kept in memory (server/cache.py), like the Streamlit app keeps them.
 """
 

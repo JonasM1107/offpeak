@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · offpeak</title>
+<!-- The sign-in, as in the Streamlit app (app/ui/account.py): first the role, then email and
+     password. assets/login.js sends them to /api/sign-in. The class names st-key-... are the
+     ones Streamlit gives these cards: the background (views/login_bg.html, shared by both
+     apps) finds the cards by them and lets the light follow the cursor. -->
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/fonts.css">
+<link rel="stylesheet" href="/assets/login.css">
+</head>
+<body>
+<iframe id="background" src="/views/login_bg.html" title="Moving lines, only decoration" aria-hidden="true" tabindex="-1"></iframe>
+<main>
+  <p id="wait" role="status">offpeak</p>
+
+  <section class="st-key-card_roles" id="roles" aria-labelledby="roles-title" hidden>
+    <div class="logo">off<b>peak</b></div>
+    <h1 id="roles-title">Sign in</h1>
+    <p class="sub">Who is offpeak for today?</p>
+    <div class="cards">
+      <div class="st-key-role_home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/><path d="M14.5 8.5l3-2.2"/></svg>
+        <h3>Homeowner</h3>
+        <p>Your house, your solar, your car: run the washing machine, the heat pump and the wallbox when power is cheapest.</p>
+        <button type="button" class="primary" data-role="home">Continue as Homeowner</button>
+      </div>
+      <div class="st-key-role_business">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V10l6 4V10l6 4V6l6 4v11z"/><path d="M7 17h2M12 17h2M17 17h2"/></svg>
+        <h3>Business (SME)</h3>
+        <p>Your site and its machines: plan furnaces, chargers and cooling around tomorrow's prices and your own sun and wind.</p>
+        <button type="button" class="secondary" data-role="business">Continue as Business (SME)</button>
+      </div>
+    </div>
+    <a class="quiet" href="/">← Back to the homepage</a>
+  </section>
+
+  <section class="st-key-card_login" id="login" aria-labelledby="login-title" hidden>
+    <div class="logo">off<b>peak</b></div>
+    <h1 id="login-title">Sign in</h1>
+    <p class="sub"><span class="role-chip" id="chosen"></span></p>
+    <form id="form" method="post" action="/api/sign-in">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" maxlength="200" autocomplete="username" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" maxlength="200" autocomplete="current-password" required>
+      <p id="problem" role="alert" hidden></p>
+      <button type="submit" class="primary" id="submit">Sign in</button>
+    </form>
+    <p class="caption">You stay signed in on this browser for 24 hours.</p>
+    <button type="button" class="quiet" id="change">← Choose another role</button>
+    <a class="quiet" href="/">← Back to the homepage</a>
+  </section>
+</main>
+<noscript>Signing in needs JavaScript. Please switch it on.</noscript>
+<script src="/assets/login.js"></script>
+</body>
+</html>

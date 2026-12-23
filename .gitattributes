@@ -1,0 +1,6 @@
+# Made by scripts/build_pages.py from app/ui/web/ and app/static/: GitHub folds them in a diff.
+public/index.html linguist-generated
+public/views/** linguist-generated
+public/static/** linguist-generated
+# Files made by others
+public/assets/vendor/** linguist-vendored
