@@ -95,9 +95,32 @@ const save = () => { try { window.parent.offpeakSend({ machines }); } catch (e) 
 let sel = 0;
 
 // ── The search (same rules as offpeak/cockpit.py) ──────────────────────────
-function jobCost(start, m, buy, surplus) {
-  let c = 0;
-  for (let h = start; h < start + m.hours; h++) { const own = Math.min(m.kw, surplus[h]); c += (own * H.sell[h] + (m.kw - own) * buy[h]) / 100; }
+// kW of own power per hour of a run: first what would be sold, then the battery, whose charge
+// all hours of the run share (own_used in offpeak/cockpit.py)
+function ownUsed(start, m, own) {
+  const out = []; let taken = 0;
+  for (let h = start; h < start + m.hours; h++) {
+    const free = Math.min(m.kw, own.free[h]);
+    const battery = Math.max(0, Math.min(m.kw - free, own.give[h], own.spare[h] - taken));
+    taken += battery; out.push(free + battery);
+  }
+  return out;
+}
+// take a run's own power out, so the next machine does not count it again (use_up)
+function useUp(start, m, left) {
+  let first = start, end = start + m.hours, taken = 0;
+  while (first > 0 && left.free[first - 1] <= 0) first--;
+  while (end < N && left.free[end] <= 0) end++;
+  ownUsed(start, m, left).forEach((own, k) => {
+    const h = start + k, free = Math.min(own, left.free[h]);
+    left.free[h] -= free; left.give[h] -= own - free; taken += own - free;
+  });
+  for (let h = first; h < end; h++) left.spare[h] = Math.max(0, left.spare[h] - taken);
+}
+const copyOwn = o => ({ free: o.free.slice(), spare: o.spare.slice(), give: o.give.slice() });
+function jobCost(start, m, buy, ownPower) {
+  let c = 0; const used = ownUsed(start, m, ownPower);
+  for (let h = start; h < start + m.hours; h++) { const own = used[h - start]; c += (own * H.sell[h] + (m.kw - own) * buy[h]) / 100; }
   return c;
 }
 function startsOn(day, m) {
@@ -115,9 +138,9 @@ function usualStart(m) {  // the next day whose usual start has not passed yet
 }
 // every machine at its cheapest start this week, largest first, sharing the own surplus
 function planAll() {
-  const left = H.surplus.slice(), res = [];
+  const left = copyOwn(H.own), res = [];
   machines.map((m, i) => i).sort((a, b) => machines[b].kw - machines[a].kw).forEach(i => {
-    const m = machines[i], mine = left.slice();
+    const m = machines[i], mine = copyOwn(left);
     const perDay = DAYS.map((_, d) => bestOn(d, m, mine)).filter(Boolean).sort((a, b) => a.cost - b.cost);
     const best = perDay[0] || null, u = usualStart(m);
     const r = { best, alts: perDay.slice(1, 4), usual: null, saving: null, lo: null, hi: null, own: 0 };
@@ -129,9 +152,8 @@ function planAll() {
         const b = jobCost(u, m, H.buy_hi, mine) - jobCost(best.start, m, H.buy_hi, mine);
         r.lo = Math.min(a, b, r.saving); r.hi = Math.max(a, b, r.saving);
       }
-      let own = 0;
-      for (let h = best.start; h < best.start + m.hours; h++) { own += Math.min(m.kw, left[h]); left[h] = Math.max(0, left[h] - m.kw); }
-      r.own = own / (m.kw * m.hours);
+      r.own = ownUsed(best.start, m, left).reduce((a, b) => a + b, 0) / (m.kw * m.hours);
+      useUp(best.start, m, left);
     }
     res[i] = r;
   });

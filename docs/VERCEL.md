@@ -140,6 +140,8 @@ the two apps show different savings.
 
 1. vercel.com → Add New → Project → import `JonasM1107/offpeak`. Framework preset: FastAPI (or
    "Other"); root directory: the repository root.
+   Jonas has to do this: Vercel only lets the owner of a personal GitHub repository import it,
+   not a collaborator.
 2. Settings → Environment Variables: the same names as `.env.example` (`DATABASE_URL`,
    `OFFPEAK_EDITORS`, `OFFPEAK_PASSWORD_HASH`, `OFFPEAK_AUTH_SECRET`, `ANTHROPIC_API_KEY`).
    Values from the team password manager, never in the repository. `DATABASE_URL` is the

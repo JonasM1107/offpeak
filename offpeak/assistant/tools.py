@@ -14,7 +14,16 @@ import json
 from dataclasses import dataclass
 from datetime import date
 
-from offpeak.cockpit import Machine, describe_plan, job_cost, starts, week_plan, when
+from offpeak.cockpit import (
+    Machine,
+    describe_plan,
+    job_cost,
+    own_of,
+    own_used,
+    starts,
+    week_plan,
+    when,
+)
 
 
 @dataclass
@@ -121,8 +130,9 @@ def find_best_time(ctx: Context, args: dict) -> dict:
     days = [_day(ctx, args["day"])] if args.get("day") else known_days(ctx)
     job = Machine(m["name"] if m else "job", kw, length, earliest, finish_by, earliest)
     h = ctx.hours
+    own = own_of(h)
     options = [
-        (job_cost(s, job, h["buy"], h["sell"], h["surplus"]), s)
+        (job_cost(s, job, h["buy"], h["sell"], own), s)
         for d in days
         for s in starts(d["start"], job, len(h["buy"]), not_before=ctx.now_index)
     ]
@@ -131,9 +141,9 @@ def find_best_time(ctx: Context, args: dict) -> dict:
     options.sort()
     cost, best = options[0]
     worst_cost, worst = options[-1]
-    own = sum(min(kw, h["surplus"][i]) for i in range(best, best + length)) / (kw * length)
-    lo = job_cost(best, job, h["buy_lo"], h["sell"], h["surplus"])
-    hi = job_cost(best, job, h["buy_hi"], h["sell"], h["surplus"])
+    own_share = sum(own_used(best, job, own)) / (kw * length)
+    lo = job_cost(best, job, h["buy_lo"], h["sell"], own)
+    hi = job_cost(best, job, h["buy_hi"], h["sell"], own)
     result = {
         "machine": m["name"] if m else None,
         "power_kw": kw,
@@ -141,7 +151,7 @@ def find_best_time(ctx: Context, args: dict) -> dict:
         "cost_eur": _eur(cost),
         "likely_cost_range_eur": [_eur(min(lo, hi)), _eur(max(lo, hi))],
         "average_price_ct_kwh": round(sum(h["buy"][best : best + length]) / length, 1),
-        "own_solar_wind_share_pct": round(own * 100),
+        "own_solar_wind_share_pct": round(own_share * 100),
         "prices_from": _source(ctx, best, length),
         "most_expensive_in_window": when(h, worst, length),
         "saving_vs_most_expensive_eur": _eur(worst_cost - cost),
@@ -153,7 +163,7 @@ def find_best_time(ctx: Context, args: dict) -> dict:
         day_start = next(d["start"] for d in known_days(ctx) if d["start"] <= best < d["end"])
         usual = day_start + m["usual_start"]
         if usual >= ctx.now_index and usual + length <= len(h["buy"]):
-            usual_cost = job_cost(usual, job, h["buy"], h["sell"], h["surplus"])
+            usual_cost = job_cost(usual, job, h["buy"], h["sell"], own)
             result["usual_start"] = when(h, usual, length)
             result["saving_vs_usual_eur"] = _eur(usual_cost - cost)
     return result
