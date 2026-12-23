@@ -68,7 +68,7 @@ def test_a_measured_day_has_the_shape_of_a_plan(slots):
     assert len(m["rows"]) == 24 and set(m["series"]) == {c.id for c in comps}
     # a meter sees the house, not each device: all consumption is the base load's
     assert sum(m["series"]["home-base"]) == pytest.approx(sum(r["load_kw"] for r in m["rows"]))
-    assert sum(m["series"]["home-wallbox"]) == 0
+    assert sum(m["series"]["home-washer"]) == 0
     # a sunny June day: selling earns more than buying costs, so the bill can be negative
     assert isinstance(m["bill"]["total"], float) and len(m["price_class"]) == 24
 
