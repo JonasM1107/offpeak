@@ -120,7 +120,9 @@ def read_session(
         expires = int(expires)
     except (ValueError, UnicodeDecodeError):
         return None
-    if len(rest) > 1 or not hmac.compare_digest(signature, _sign("|".join(body), secret)):
+    # compared as bytes: as text, a made-up signature with an "é" would be an error, not a "no"
+    genuine = hmac.compare_digest(signature.encode(), _sign("|".join(body), secret).encode())
+    if len(rest) > 1 or not genuine:
         return None
     if now.timestamp() >= expires or email not in allowed:
         return None

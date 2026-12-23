@@ -9,11 +9,16 @@ Run it locally:  uv run uvicorn server.main:app --reload   (then open http://loc
 
 from pathlib import Path
 
-from fastapi import FastAPI
+from dotenv import load_dotenv
+from fastapi import FastAPI, Request
+from fastapi.exceptions import HTTPException
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
 
 from offpeak import db
+from server import api
+
+load_dotenv()  # locally the settings are in .env; on Vercel they are real ones already
 
 app = FastAPI(
     title="offpeak API",
@@ -22,6 +27,34 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+app.include_router(api.router)
+
+
+@app.middleware("http")
+async def private_unless_said_otherwise(request: Request, call_next):
+    """An answer of the API may be kept only if its endpoint says so. A new endpoint, or an
+    error, that nobody thought about is so never handed to the next visitor."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", api.OWN)
+    return response
+
+
+@app.exception_handler(HTTPException)
+def say_what_is_wrong(request: Request, err: HTTPException) -> JSONResponse:
+    """Errors we raise ourselves (not signed in, source down, wrong period), as {"error"}."""
+    return JSONResponse({"error": err.detail}, err.status_code)
+
+
+@app.exception_handler(Exception)
+def unexpected(request: Request, err: Exception) -> JSONResponse:
+    """A mistake of ours: a plain message for the visitor, the details only in the log."""
+    print(f"offpeak: {request.url.path} failed: {err!r}")
+    return JSONResponse(
+        {"error": "Something went wrong on our side. Please try again in a few minutes."},
+        500,
+        headers={"Cache-Control": api.OWN},  # this answer does not pass the middleware
+    )
 
 
 @app.get("/api/health")
@@ -32,8 +65,7 @@ def health() -> dict:
     if not url:
         return {"ok": True, "database": "not configured"}
     try:
-        with db.get_engine(url).connect() as conn:
-            conn.execute(text("select 1"))
+        api.connected(url)  # remembered for a minute: anyone may call this address
     except Exception as err:  # wrong password, Supabase paused, no network
         print(f"offpeak: health check cannot reach the database: {err.__class__.__name__}")
         return {"ok": True, "database": "unreachable"}

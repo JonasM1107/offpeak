@@ -215,3 +215,35 @@ def test_replace_components_keeps_the_old_site_when_saving_fails(engine):
     with pytest.raises(IntegrityError):
         db.replace_components(engine, 1, [broken])
     assert [c["name"] for c in db.read_components(engine, 1)] == ["Old battery"]
+
+
+# ── Supabase's transaction pooler (port 6543), which the Vercel API uses ─────
+
+
+def test_the_transaction_pooler_gets_no_prepared_statements():
+    pooler = "postgresql://u:pw@region.pooler.supabase.com:6543/postgres"
+    assert db.connect_args(pooler) == {"prepare_threshold": None, "connect_timeout": 5}
+
+
+def test_other_database_addresses_keep_the_usual_settings():
+    # the session pooler (jobs, Streamlit) and a local database, with and without a port
+    for url in (
+        "postgresql+psycopg://u:pw@region.pooler.supabase.com:5432/postgres",
+        "postgresql://u:pw@localhost/postgres",
+    ):
+        assert db.connect_args(url) == {}, url
+
+
+def test_a_query_repeated_often_is_never_prepared_with_the_pooler_settings(engine):
+    """psycopg prepares a query on the server after a few repeats. The transaction pooler
+    gives the next query to another server connection, where that name is unknown."""
+    from sqlalchemy import create_engine, text
+
+    pooled = create_engine(
+        engine.url, connect_args=db.connect_args("postgresql://u:pw@pooler:6543/postgres")
+    )
+    with pooled.connect() as conn:
+        for _ in range(12):
+            conn.execute(text("select count(*) from prices_da")).scalar()
+        assert conn.execute(text("select count(*) from pg_prepared_statements")).scalar() == 0
+    pooled.dispose()

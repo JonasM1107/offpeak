@@ -3,7 +3,8 @@
 With a database (DATABASE_URL in .env or in Streamlit secrets) the pages read what the
 scheduled jobs stored. If something is missing there, for example tomorrow's prices right
 after publication, the page fetches it from the API itself and stores it ("fetch on view").
-Without a database the pages call the APIs directly, as before.
+Without a database the pages call the APIs directly, as before. That loading is in
+offpeak/live.py, shared with the web API (server/); here Streamlit keeps the results.
 """
 
 import threading
@@ -14,21 +15,18 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import Engine
 
-from offpeak import components, db, http, layout
-from offpeak.analysis import covers_days
-from offpeak.markets import energy_charts
+from offpeak import components, db, http, layout, live
+from offpeak.config import MARKET_TZ
 from offpeak.settings import lookup
-from offpeak.sites import DEMO_SITE, site_for
+from offpeak.sites import site_for
 from offpeak.timeutils import day_slots, market_today
 from offpeak.weather import open_meteo
 
-MARKET_TZ = "Europe/Berlin"
 # A visitor is waiting: one quick retry and at most 8 s per answer, instead of the jobs'
 # four retries and 30 s (offpeak/http.py). When a source keeps failing, the pages fall back
 # to stored data or a clear message.
 http.retries = 1
 http.timeout_s = 8
-WEATHER_MAX_AGE = timedelta(hours=6)  # older stored forecasts are refreshed from the API
 
 
 def now_utc() -> pd.Timestamp:
@@ -42,14 +40,6 @@ def _database_url() -> str | None:
 def engine() -> Engine | None:
     url = _database_url()
     return db.get_engine(url) if url else None
-
-
-def _store_quietly(write) -> None:
-    """Fetch-on-view writes are a bonus; a failed write must never break the page."""
-    try:
-        write()
-    except Exception as err:
-        print(f"offpeak: could not store fetched data: {err}")
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -67,22 +57,7 @@ def past_prices(start: date, end: date) -> tuple[pd.DataFrame, datetime, str]:
 
 
 def _load_prices(start: date, end: date) -> tuple[pd.DataFrame, datetime, str]:
-    eng = engine()
-    first = day_slots(start, MARKET_TZ)[0]
-    after = day_slots(end, MARKET_TZ)[-1] + timedelta(minutes=15)
-    if eng is not None:
-        try:
-            stored = db.read_prices(eng, DEMO_SITE.zone, first, after)
-        except Exception as err:
-            print(f"offpeak: database read failed, using the API: {err}")
-        else:
-            # history before October 2025 is hourly, so count hours per day, not slots
-            if covers_days(stored, start, end, MARKET_TZ):
-                return stored, datetime.now(UTC), "database"
-    fetched = energy_charts.fetch_day_ahead(DEMO_SITE.zone, start, end)
-    if eng is not None and not fetched.empty:
-        _store_quietly(lambda: db.upsert_prices(eng, fetched, DEMO_SITE.zone))
-    return fetched, datetime.now(UTC), "API"
+    return live.load_prices(engine(), start, end)
 
 
 def today_and_tomorrow() -> tuple[pd.DataFrame, pd.DataFrame, datetime, str]:
@@ -111,38 +86,8 @@ def weather(days: int = 3) -> tuple[pd.DataFrame | None, datetime, str | None, s
 def _weather_week(
     profile: str, days: int = 7
 ) -> tuple[pd.DataFrame | None, datetime, str | None, str]:
-    here = site_for(profile)  # the role's site: its place and the direction of its panels
-    eng = engine()
-    now = datetime.now(UTC)
-    start = day_slots(market_today(), MARKET_TZ)[0]
-    stored, run_at = None, None
-    if eng is not None:
-        try:
-            stored, run_at = db.read_latest_weather(
-                eng, here.id, start, start + timedelta(days=days)
-            )
-        except Exception as err:
-            print(f"offpeak: database read failed, using the API: {err}")
-        else:
-            if run_at is not None and now - run_at < WEATHER_MAX_AGE:
-                return stored, run_at, None, "database"
-    try:
-        # 15 s: Open-Meteo is sometimes slow, and this runs only when nothing fresh is stored
-        fetched = open_meteo.fetch_weather(here, days=days, timeout=15)
-    except Exception as err:  # shown on the page as a designed state, never as a traceback
-        if stored is not None and not stored.empty:  # an older forecast beats none
-            print(f"offpeak: weather API failed, using the forecast from {run_at}: {err}")
-            return stored, run_at, None, "database"
-        return None, now, str(err), "API"
-    if eng is not None:
-        _store_quietly(lambda: db.upsert_weather(eng, fetched, here.id, now))
-    # The API's day starts at midnight UTC, one or two hours after the German day did. An
-    # older stored forecast still has those first hours: keep them, so the site view does not
-    # fall back to its demo curve there (it showed wind power on a calm night).
-    if stored is not None and not stored.empty and not fetched.empty:
-        earlier = stored[stored["ts"] < fetched["ts"].min()]
-        fetched = pd.concat([earlier, fetched], ignore_index=True)
-    return fetched, now, None, "API"
+    # the role's site: its place and the direction of its panels
+    return live.weather_week(engine(), site_for(profile), days)
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -371,38 +316,9 @@ def _machines_key() -> str:
 
 @st.cache_data(ttl=3 * 3600, show_spinner=False)
 def price_drivers(start: date, end: date) -> pd.DataFrame | None:
-    """Wind, sun and temperature as forecast 1..7 days before each hour, for the price model.
-
-    From the database, which the daily job keeps up to date. If the stored days do not reach
-    far enough ahead, only the recent days are fetched again; if the history is missing (the
-    first time), the whole range is fetched once and stored. None if nothing can be had: the
-    forecast then runs without weather."""
-    from offpeak.jobs.ingest_drivers import DAYS_BACK
-    from offpeak.weather.price_drivers import fetch_drivers
-
-    eng = engine()
-    first = pd.Timestamp(start, tz="UTC")
-    after = pd.Timestamp(end, tz="UTC") + timedelta(days=1)
-    stored = pd.DataFrame()
-    if eng is not None:
-        try:
-            stored = db.read_drivers(eng, first, after)
-        except Exception as err:  # e.g. migration 004 not applied yet
-            print(f"offpeak: cannot read weather_drivers: {err}")
-    has_history = not stored.empty and stored.index.min() <= first + timedelta(days=3)
-    if has_history and stored.index.max() >= after - timedelta(days=2):
-        return stored
-    fetch_from = market_today() - timedelta(days=DAYS_BACK) if has_history else start
-    try:
-        fetched = fetch_drivers(fetch_from, end)
-    except Exception as err:
-        print(f"offpeak: price drivers unavailable: {err}")
-        return stored if has_history else None
-    if eng is not None:
-        _store_quietly(lambda: db.upsert_drivers(eng, fetched))
-    if not has_history:
-        return fetched
-    return pd.concat([stored[stored.index < fetched.index.min()], fetched])
+    """Wind, sun and temperature as forecast 1..7 days before each hour, for the price model
+    (offpeak/live.py). None if nothing can be had: the forecast then runs without weather."""
+    return live.price_drivers(engine(), start, end)
 
 
 def price_outlook() -> tuple[pd.Series, pd.DataFrame] | None:
@@ -420,30 +336,7 @@ def price_outlook() -> tuple[pd.Series, pd.DataFrame] | None:
 
 @st.cache_data(ttl=900, show_spinner=False, max_entries=4)
 def _price_outlook(today: date, tomorrow_published: bool):
-    from offpeak.analysis import hourly
-    from offpeak.forecast.outlook import quick_outlook, still_ahead
-
-    loaded, _, _ = prices(today - timedelta(days=15), today + timedelta(days=1))
-    if loaded.empty:
-        return None
-    history = hourly(loaded, MARKET_TZ).set_index("ts")["ct"]
-    eng = engine()
-    if eng is not None:
-        try:
-            stored = db.read_outlook(eng)
-        except Exception as err:  # e.g. migration 005 not applied yet
-            print(f"offpeak: cannot read price_outlook: {err}")
-        else:
-            ahead = still_ahead(stored, history.index.max(), MARKET_TZ)
-            if not ahead.empty:
-                return history, ahead
-    # nothing stored: a quick outlook from ten weeks of prices, never stored (the job's is better)
-    longer, _, _ = prices(today - timedelta(days=70), today + timedelta(days=1))
-    try:
-        out = quick_outlook(hourly(longer, MARKET_TZ).set_index("ts")["ct"], MARKET_TZ)
-    except ValueError:  # too little history
-        return None
-    return history, out
+    return live.price_outlook(engine(), today, prices)
 
 
 # ── The coming days, for the cockpit and the dashboard's plan ────────────────
@@ -454,10 +347,7 @@ def hours_ahead() -> tuple[dict, int] | None:
     and the index of the current hour. None if prices are unavailable. Without a weather
     forecast the plan still works on prices alone (no own power counted); the result then
     says so in "weather_missing"."""
-    from offpeak.cockpit import horizon
     from offpeak.markets.energy_charts import PriceSourceError
-    from offpeak.tariffs import tariff_for
-    from offpeak.weather.outlook import generation
 
     try:
         found = price_outlook()
@@ -466,27 +356,8 @@ def hours_ahead() -> tuple[dict, int] | None:
     if not found:
         return None
     week, _, _, _ = weather(days=7)
-    history, forecast = found
-    assets, _ = components.site_model(site_components()[0])
-    weather_missing = week is None or week.empty
-    if weather_missing:  # plan on prices alone, counting no own solar or wind power
-        gen = pd.DataFrame({"ts": pd.DatetimeIndex([], tz="UTC"), "pv_kw": [], "wind_kw": []})
-    else:
-        gen = generation(week, assets.pv_kwp, assets.turbine_kw * assets.turbines)
-    hours = horizon(
-        history,
-        forecast,
-        gen,
-        base_kw=expected_load(site_components()[0], 7) or assets.cold_store_kw,
-        tariff=tariff_for(role(), site_components()[0]),
-        tz=MARKET_TZ,
-        today=market_today(),
-        battery_kwh=assets.battery_kwh,
-        battery_kw=assets.battery_kw,
-    )
-    hours["weather_missing"] = weather_missing
-    now = int(now_utc().floor("h").timestamp())
-    return hours, next((i for i, t in enumerate(hours["t"]) if t >= now), 0)
+    comps = site_components()[0]
+    return live.hours_ahead(found, week, comps, role(), expected_load(comps, 7))
 
 
 def machines_to_plan() -> tuple[list[dict], bool, str]:
@@ -545,9 +416,7 @@ def today_plan(inputs: pd.DataFrame, setup: tuple) -> dict:
 
 
 def _stamp(slots: pd.DataFrame) -> tuple:
-    """What a kept result based on measurements depends on: new or deleted ones change it."""
-    sums = slots.select_dtypes("number").sum()  # solar, consumption, grid, battery
-    return (len(slots), slots["ts"].max(), *(round(float(x), 3) for x in sums))
+    return live.stamp(slots)
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -561,30 +430,19 @@ def savings_replay(
     `n_days` measured days are replayed instead, with their real consumption, solar power and
     battery. These can end before `end`, on the last day the home uploaded."""
     from offpeak import savings
-    from offpeak.load import measured
-    from offpeak.tariffs import tariff_for
 
     comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
-    start = end - timedelta(days=n_days - 1)
     # The profile comes from the components, not from the sign-in: this also runs in a
     # background thread (saved_recently), which has no browser session to ask.
     profile = comps[0].profile if comps else "business"
-    if _slots is not None:
-        days = [d for d in measured.full_days(_slots, MARKET_TZ) if d <= end][-n_days:]
-        if not days:
-            return []
-        loaded, _, _ = past_prices(days[0], days[-1])
-        tariff = tariff_for(profile, comps)
-        out = savings.replay_measured(loaded, _slots, comps, tariff, MARKET_TZ, days)
-        _REPLAYED[(end, n_days, setup, stamp)] = savings.summary(out)
-        return out
-    loaded, _, _ = past_prices(start, end)
-    past = archive_weather(start, end, profile)
-    assets, _ = components.site_model(comps)
-    days = [start + timedelta(days=i) for i in range(n_days)]
-    tariff = tariff_for(profile, comps)
-    out = savings.replay(loaded, past, comps, tariff, MARKET_TZ, days)
-    _REPLAYED[(end, n_days, setup)] = savings.summary(out)
+
+    def archive(first: date, last: date) -> pd.DataFrame:
+        return archive_weather(first, last, profile)
+
+    out = live.savings_replay(past_prices, archive, comps, profile, end, n_days, _slots)
+    key = (end, n_days, setup) if _slots is None else (end, n_days, setup, stamp)
+    if out or _slots is None:
+        _REPLAYED[key] = savings.summary(out)
     return out
 
 
@@ -634,7 +492,6 @@ def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
 # Stored in site_measurements with the role's profile and site (offpeak/db.py), so they
 # never reach a business's models. Without a database they live in this tab only.
 MEASURED_KEY = "measurements_{}"
-MEASURED_YEARS = 4  # how far back the pages read
 
 
 def _measured_session() -> pd.DataFrame | None:
@@ -664,10 +521,7 @@ def measurements() -> tuple[pd.DataFrame, str]:
 
 @st.cache_data(ttl=600, show_spinner=False, max_entries=4)
 def _read_measured(site_id: int, profile: str, today: date) -> pd.DataFrame:
-    end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-    return db.read_measurements(
-        engine(), site_id, profile, end - timedelta(days=365 * MEASURED_YEARS), end
-    )
+    return live.read_measurements(engine(), profile, today)
 
 
 def save_measurements(slots: pd.DataFrame) -> str:
@@ -733,24 +587,16 @@ def expected_load(comps, n_days: int) -> dict[date, list[float]] | None:
     slots, _ = measurements()
     if slots.empty:
         return None
-    today = market_today()
-    # the forecast reaches 7 days past the last measurement; older than that, do not train it
-    reaches = slots["ts"].max().tz_convert(MARKET_TZ).date() + timedelta(days=7) >= today
-    found = load_forecast() if reaches else None
+    found = load_forecast() if live.forecast_reaches_today(slots) else None
     return _expected_load(
-        _stamp(slots), setup_key(comps), today, n_days, slots, found[0] if found else None
+        _stamp(slots), setup_key(comps), market_today(), n_days, slots, found[0] if found else None
     )
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=8)
 def _expected_load(stamp, setup, today, n_days, _slots, _forecast):
-    from offpeak.load import measured
-
     comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
-    days = [today + timedelta(days=i) for i in range(n_days)]
-    return measured.expected_load(
-        _slots, components.site_model(comps)[1], MARKET_TZ, days, _forecast
-    )
+    return live.expected_load(_slots, comps, n_days, _forecast)
 
 
 def with_expected_load(inputs: pd.DataFrame, comps) -> pd.DataFrame:
