@@ -16,12 +16,20 @@ const PAGES = {
     view: 'dashboard', data: '/api/dashboard', wait: 'Looking at the coming hours…',
     eyebrow: me => `${me.site.name} · ${me.site.city} · ${me.site.zone}`,
     title: me => `${greeting()}, ${me.name.split(' ')[0]}`,
-    prepare: d => { d.saved_follows = true; },
+    prepare: (d, me) => {
+      d.saved_follows = true;
+      d.saved_example = me.role === 'home' && !d.saved_measured;  // simulated: the card says so
+    },
     after: fillSavings,
   },
   power: {
-    view: 'prices', data: '/api/prices', wait: 'Loading two years of prices…',
+    // Everybody gets the same prices, kept close to the visitor by Vercel. With the day in the
+    // address, yesterday's answer can never be handed out as today's.
+    view: 'prices', data: () => `/api/prices?day=${germanDay()}`, wait: 'Loading two years of prices…',
     eyebrow: me => `Day-ahead market · ${me.site.zone}`, title: () => 'Power',
+    // still another day, for example because this device's clock is wrong: say which one
+    warn: d => d.today === germanDay() ? ''
+      : `These are the prices of ${longDay(d.today)}. Where it says "Today", that day is meant.`,
   },
   weather: {
     view: 'weather', data: '/api/weather', wait: 'Loading the forecast…',
@@ -42,6 +50,21 @@ function localTime(seconds) {
   return new Intl.DateTimeFormat('en-GB', {
     timeZone: TZ, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit',
   }).format(seconds * 1000);
+}
+
+// Today in Germany as 2026-12-23, by the clock of this device.
+function germanDay() {
+  const part = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(Date.now()).map(p => [p.type, p.value]));
+  return `${part.year}-${part.month}-${part.day}`;
+}
+
+// 2026-12-23 as "Wednesday 23 December"; noon, so that no time zone makes it another day
+function longDay(day) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long',
+  }).format(new Date(`${day}T12:00:00Z`));
 }
 
 function greeting() {
@@ -183,7 +206,7 @@ function wait(sentence) {
 
 function showProblem(sentence) {
   if (PAGE.eyebrow && !$('heading').hidden) live(false);
-  $('notice').hidden = true;
+  notice('');
   const box = make('div', '', 'message');
   box.setAttribute('role', 'alert');
   const again = make('button', 'Try again', 'button');
@@ -196,15 +219,19 @@ function showProblem(sentence) {
 // Called by the view itself if its script fails (scripts/build_pages.py: DATA).
 window.viewFailed = () => showProblem('This page could not be drawn. Please try again.');
 
-// While the database is down the site's own components cannot be read; the API then answers
-// for the demo site and says so, and so must we.
-function sayWhoseNumbers(data, me) {
+// While the database is down the site's own components and measurements cannot be read; the API
+// then answers with example values and says so, and so must we.
+function whoseNumbers(data, me) {
   const site = data.site || {};
-  const demo = site.components_from === 'unavailable' || site.machines_from === 'unavailable';
-  $('notice').textContent = demo
+  const down = [site.components_from, site.machines_from, site.measurements_from].includes('unavailable');
+  return down
     ? `Your saved ${me.words.site} and ${me.words.machines} cannot be loaded right now. What you see is calculated with example values, not with your own.`
     : '';
-  $('notice').hidden = !demo;
+}
+
+function notice(sentence) {
+  $('notice').textContent = sentence;
+  $('notice').hidden = !sentence;
 }
 
 function showView(data) {
@@ -223,7 +250,9 @@ async function fillSavings(frame, data) {
     const answer = await ask('/api/savings?days=30');
     // If the database went away since the page was loaded, this saving is the demo site's and
     // must not stand next to the visitor's own plan. (Was it away before, the notice says so.)
-    if (answer.site.components_from === data.site.components_from) { saved = answer.summary; state = 'ready'; }
+    const same = ['components_from', 'measurements_from'].every(k => answer.site[k] === data.site[k])
+      && answer.measured === data.saved_measured;
+    if (same) { saved = answer.summary; state = 'ready'; }
   } catch (err) { /* the tile then says that it is not available */ }
   data.saved = saved; data.saved_state = state;  // in case the view has not started yet
   const show = frame.contentWindow && frame.contentWindow.showSaved;
@@ -234,7 +263,7 @@ async function start() {
   wait(PAGE.wait);
   try {
     // both at once; whoever is not signed in is sent away by the first answer
-    const answers = [ask('/api/me', 30), ask(PAGE.data)];
+    const answers = [ask('/api/me', 30), ask(typeof PAGE.data === 'function' ? PAGE.data() : PAGE.data)];
     answers[1].catch(() => {});  // looked at below, after the menu is there
     const me = await answers[0];
     drawMenu(me);
@@ -243,9 +272,9 @@ async function start() {
     $('badge').hidden = true;
     $('heading').hidden = false;
     const data = await answers[1];
-    if (PAGE.prepare) PAGE.prepare(data);
+    if (PAGE.prepare) PAGE.prepare(data, me);
     live(true);
-    sayWhoseNumbers(data, me);
+    notice((PAGE.warn && PAGE.warn(data)) || whoseNumbers(data, me));
     const frame = showView(data);
     if (PAGE.after) PAGE.after(frame, data);
   } catch (err) {
