@@ -219,14 +219,18 @@ function showProblem(sentence) {
 // Called by the view itself if its script fails (scripts/build_pages.py: DATA).
 window.viewFailed = () => showProblem('This page could not be drawn. Please try again.');
 
-// While the database is down the site's own components and measurements cannot be read; the API
-// then answers with example values and says so, and so must we.
+// While the database is down the site's own components cannot be read; the API then answers for
+// the demo site and says so, and so must we. The measurements can also be missing alone; only
+// the dashboard uses them.
 function whoseNumbers(data, me) {
   const site = data.site || {};
-  const down = [site.components_from, site.machines_from, site.measurements_from].includes('unavailable');
-  return down
-    ? `Your saved ${me.words.site} and ${me.words.machines} cannot be loaded right now. What you see is calculated with example values, not with your own.`
-    : '';
+  if (site.components_from === 'unavailable' || site.machines_from === 'unavailable') {
+    return `Your saved ${me.words.site} and ${me.words.machines} cannot be loaded right now. What you see is calculated with example values, not with your own.`;
+  }
+  if (site.measurements_from === 'unavailable' && 'saved_measured' in data) {
+    return 'Your measurements cannot be loaded right now. Consumption and savings are simulated, not measured.';
+  }
+  return '';
 }
 
 function notice(sentence) {

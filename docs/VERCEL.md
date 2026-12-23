@@ -198,7 +198,7 @@ Until then the sign-in works, but every copy of the API counts wrong tries for i
 outage elsewhere breaks a page and no visitor's address is passed on to Google.
 
 **The pages say what the numbers are.** While the database is down, a notice says that example
-values are shown. A home without measurements reads "Example: simulated, not measured" at its
+values are shown; if only the measurements cannot be read, it says just that. A home without measurements reads "Example: simulated, not measured" at its
 30-day saving; one with measurements reads which days were measured. The Power page asks for
 `/api/prices?day=<today>`: the API ignores `day`, but Vercel keeps one answer per address, so
 yesterday's is never shown as today's. If the answer is for another day after all, a notice
