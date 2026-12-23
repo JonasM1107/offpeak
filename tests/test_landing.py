@@ -15,8 +15,8 @@ SECRET = "test-secret"
 
 
 @pytest.fixture(autouse=True)
-def setup(monkeypatch):
-    """Sign-in configured as on the server; no database is touched."""
+def setup(monkeypatch, saved_sources):
+    """Sign-in configured as on the server; no database is touched, no API is called."""
     monkeypatch.setattr(db, "database_url", lambda: None)
     monkeypatch.setenv("OFFPEAK_EDITORS", "ann@example.com")
     monkeypatch.setenv("OFFPEAK_PASSWORD_HASH", auth.hash_password("pw", salt="s"))

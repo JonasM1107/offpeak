@@ -16,6 +16,7 @@ import time
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import requests
 
 from offpeak import http
 from offpeak.config import DEFAULT_ZONE, ENERGY_CHARTS_SOURCE, ENERGY_CHARTS_URL
@@ -26,7 +27,7 @@ PRICE_SERIES = "day_ahead_price"
 
 
 class PriceSourceError(RuntimeError):
-    """The source answered with something we cannot use."""
+    """The source did not answer, or answered with something we cannot use."""
 
 
 def empty_prices() -> pd.DataFrame:
@@ -67,17 +68,26 @@ def parse_prices(payload: dict) -> pd.DataFrame:
 def fetch_day_ahead(zone: str, start: date, end: date) -> pd.DataFrame:
     """Prices for every market day from start to end, both inclusive.
 
-    Returns an empty table if the days are not published yet.
+    Returns an empty table if the days are not published yet. Every way the source can fail
+    (timeout, no connection, error status, no JSON) raises PriceSourceError, because that is
+    the one error the pages catch to show their "could not be loaded" message.
     """
-    response = http.get(
-        f"{ENERGY_CHARTS_URL}/v2/price",
-        params={"bzn": zone, "start": start.isoformat(), "end": end.isoformat()},
-    )
+    try:
+        response = http.get(
+            f"{ENERGY_CHARTS_URL}/v2/price",
+            params={"bzn": zone, "start": start.isoformat(), "end": end.isoformat()},
+        )
+    except requests.RequestException as err:  # timeout, no connection, connection lost
+        raise PriceSourceError(f"Energy-Charts did not answer: {type(err).__name__}") from err
     if response.status_code == 404:
         return empty_prices()
     if response.status_code != 200:
         raise PriceSourceError(f"Energy-Charts HTTP {response.status_code}: {response.text[:200]}")
-    return parse_prices(response.json())
+    try:
+        payload = response.json()
+    except ValueError as err:  # e.g. a maintenance page instead of prices
+        raise PriceSourceError("Energy-Charts sent an answer that is not JSON") from err
+    return parse_prices(payload)
 
 
 def fetch_tomorrow(zone: str = DEFAULT_ZONE, now: datetime | None = None) -> pd.DataFrame:
