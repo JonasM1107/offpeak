@@ -21,7 +21,6 @@ from offpeak.demo_site import (
     EXPORT_EUR_KWH,
     Assets,
     FlexLoad,
-    Plan,
     day_bill,
     plan_day,
     simulate,
@@ -312,8 +311,10 @@ DEFAULT_COMPONENTS = (
 # The demo home: a real family house with solar on the roof (one of the team's, measured with
 # its Fronius inverter from Sep 2023 to Nov 2026; only these summary values are used, the
 # measurements stay out of the repository): 8 kWp, a 9.6 kWh usable battery that charges at up
-# to 6 kW and gives up to 5.5 kW, and about 3,200 kWh a year for the household. The heat pump
-# and the wallbox are typical additions, to show what a home can move to cheaper hours.
+# to 6 kW and gives up to 5.5 kW, and about 3,400 kWh a year for the household. It has no
+# electric heat pump and no wallbox, so neither is here; they can be added by hand.
+# Washing machine and dryer: hours that stand out by 1 kW (174 days a year) or 1.5 kW (71 days)
+# come alone in the measurements, hardly ever two in a row, and most often around midday.
 DEFAULT_HOME_COMPONENTS = (
     # 32 %: set from the house's own measurements. It yields about 800 kWh per kWp a year,
     # where our solar model (offpeak/generation/pv.py) gives an unshaded roof at this place
@@ -324,32 +325,17 @@ DEFAULT_HOME_COMPONENTS = (
     Component("home-pv", "pv_roof", "Rooftop solar", {"kwp": 8, "losses": 32}, "home"),
     Component("home-battery", "battery", "Home battery", {"kwh": 9.6, "kw": 5.5}, "home"),
     Component(
-        "home-heat-pump",
-        "heat_pump",
-        "Heat pump",
-        {"kw": 3, "hours": 5, "earliest": 0, "latest_end": 24, "usual_start": 6},
-        "home",
-    ),
-    Component(
-        "home-wallbox",
-        "ev_charger",
-        "Wallbox",
-        # 11 kWh a day, about 60 km by electric car
-        {"count": 1, "kw": 11, "hours": 1, "earliest": 0, "latest_end": 24, "usual_start": 18},
-        "home",
-    ),
-    Component(
         "home-washer",
         "appliance",
         "Washing machine",
-        {"kw": 1, "hours": 2, "earliest": 7, "latest_end": 23, "usual_start": 19},  # 2 kWh
+        {"kw": 1, "hours": 1, "earliest": 7, "latest_end": 23, "usual_start": 12},
         "home",
     ),
     Component(
         "home-dryer",
         "appliance",
         "Dryer",
-        {"kw": 1.5, "hours": 2, "earliest": 7, "latest_end": 23, "usual_start": 21},  # 3 kWh
+        {"kw": 1.5, "hours": 1, "earliest": 7, "latest_end": 23, "usual_start": 14},
         "home",
     ),
     # measured: 0.36 kW on average, 0.19 kW at night; washer and dryer are planned on their own
@@ -987,19 +973,32 @@ def _bill_dict(b) -> dict:
     }
 
 
-def site_day(inputs: pd.DataFrame, components, tariff: Tariff | None = None) -> dict:
+def site_day(
+    inputs: pd.DataFrame,
+    components,
+    tariff: Tariff | None = None,
+    start_kwh: dict[str, float] | None = None,
+    left_ct: float = 0.0,
+) -> dict:
     """Run the site with the Offpeak plan and the usual pattern; return all numbers per
     component and per hour for the site view.
 
     With a tariff (inputs from demo_site.apply_tariff) every cost uses the all-in price,
-    and the plan compares full bills, so it also avoids raising the demand charge."""
+    and the plan compares full bills, so it also avoids raising the demand charge.
+
+    start_kwh: what each plan's battery holds at midnight ("offpeak", "usual"), for a replay
+    of many days; None: half full. left_ct: see demo_site.plan_day. In a home only the
+    devices are planned: Offpeak cannot steer a household's battery."""
     assets, loads = site_model(components)
+    start = start_kwh or {}
+    held = {n: replace(assets, start_kwh=start.get(n)) for n in ("offpeak", "usual")}
+    home = any(c.profile == "home" for c in components)
     usual = usual_plan(loads)
-    plan = plan_day(inputs, tariff, assets, loads) if loads else Plan({}, smart_battery=True)
+    plan = plan_day(inputs, tariff, held["offpeak"], loads, left_ct, steer_battery=not home)
     plans = {"offpeak": plan, "usual": usual}
     prices = [c for c in PRICE_COLUMNS if c in inputs]
     days = {
-        name: simulate(inputs, p, assets, loads).join(inputs[prices].reset_index(drop=True))
+        name: simulate(inputs, p, held[name], loads).join(inputs[prices].reset_index(drop=True))
         for name, p in plans.items()
     }
     series = {name: component_series(day, components) for name, day in days.items()}
@@ -1044,9 +1043,13 @@ def site_day(inputs: pd.DataFrame, components, tariff: Tariff | None = None) -> 
         "rows": rows,
         "price_class": price_classes(list(buy_ct(inputs))),
         "smart_battery": plan.smart_battery,
+        "left_kwh": {
+            name: float(day["soc_pct"].iloc[-1]) / 100 * assets.battery_kwh
+            for name, day in days.items()
+        },
         "bill": (
             {
-                name: _bill_dict(day_bill(inputs, p, tariff, assets, loads))
+                name: _bill_dict(day_bill(inputs, p, tariff, held[name], loads))
                 for name, p in plans.items()
             }
             if tariff is not None

@@ -34,7 +34,7 @@ The landing page explains the idea. **Login** asks whether you are a **Business 
 |---|---|
 | **Dashboard** | What should I do now, what is next, and what does it bring? (price right now, next steps, savings, the next 36 hours; for homes also the consumption forecast) |
 | **Site view / Home view** | Where does every kilowatt go? (3D model of the site or house, hour by hour, offpeak's plan next to the usual day) |
-| **Savings** | What did it bring? (past days replayed with real prices and weather) |
+| **Savings** | What did planning bring on top of solar and battery? (past days replayed with real prices; a home on its own Fronius measurements) |
 | **Power** | What does power cost today and tomorrow, and how does the market behave? (15-minute prices, best block for a job, two years of patterns) |
 | **Weather & solar** | How much of my own power will I have? (solar and wind for 7 days, how good the forecast is) |
 | **Price outlook** | What will power cost in the days after tomorrow? (Offpeak Intelligence, checked against simple rules) |

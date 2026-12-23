@@ -48,6 +48,7 @@ def _scene(site_comps) -> dict:
     assets, _ = components.site_model(site_comps)
     tariff = tariff_for(data.role(), site_comps)
     inputs = demo_site.hourly_inputs(today_prices, weather, MARKET_TZ, assets)
+    inputs = data.with_expected_load(inputs, site_comps)  # a measured home's own consumption
     inputs = demo_site.apply_tariff(inputs, tariff, market_today())
     unplaced = [layout.without_position(c) for c in site_comps]
     day = data.site_day(inputs, data.setup_key(unplaced), data.role())

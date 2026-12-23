@@ -28,6 +28,7 @@ comps, source = data.site_components()
 assets, _ = components.site_model(comps)
 tariff = tariff_for(data.role(), comps)  # a household's tariff for a home
 inputs = demo_site.hourly_inputs(today_prices, weather, MARKET_TZ, assets)
+inputs = data.with_expected_load(inputs, comps)  # a measured home's own consumption
 inputs = demo_site.apply_tariff(inputs, tariff, market_today())
 site = {
     "name": data.site().name,
