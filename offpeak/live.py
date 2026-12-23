@@ -18,7 +18,9 @@ from sqlalchemy import Engine
 from offpeak import cockpit, components, db, savings
 from offpeak.analysis import covers_days, hourly
 from offpeak.config import MARKET_TZ
+from offpeak.forecast import load_model
 from offpeak.forecast.outlook import quick_outlook, still_ahead
+from offpeak.load import measured
 from offpeak.markets import energy_charts
 from offpeak.models import Site
 from offpeak.sites import DEMO_SITE, site_for
@@ -29,6 +31,7 @@ from offpeak.weather.outlook import generation
 
 WEATHER_MAX_AGE = timedelta(hours=6)  # older stored forecasts are refreshed from the API
 
+MEASURED_YEARS = 4  # how far back a home's measurements are read
 OUTLOOK_HISTORY_DAYS = 15  # published days price_outlook loads
 
 Prices = tuple[pd.DataFrame, datetime, str]  # the table, when loaded, "database" or "API"
@@ -192,8 +195,8 @@ def weather_week(
     return fetched, now, None, "API"
 
 
-# The functions below are for the web API. The Streamlit app has its own versions in
-# app/data.py, because there a visitor's changes can also live in their browser tab.
+# The next two are for the web API. The Streamlit app has its own versions in app/data.py,
+# because there a visitor's changes can also live in their browser tab.
 
 
 def saved_components(engine: Engine | None, role: str) -> tuple[list[components.Component], str]:
@@ -225,23 +228,31 @@ def saved_machines(engine: Engine | None, role: str, comps) -> tuple[list[dict],
     return cockpit.clean_machines(saved), "database"
 
 
-def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[dict, int] | None:
+def hours_ahead(
+    outlook, week: pd.DataFrame | None, comps, role: str, load: dict | None = None
+) -> tuple[dict, int] | None:
     """The coming 7 days hour by hour (offpeak/cockpit.py: horizon) and the index of the
     current hour. `outlook` is what price_outlook returned, `week` the site's weather; without
-    it the plan counts no own power and says so in "weather_missing". None if the price of this
-    hour is not known.
+    it the plan counts no own power and says so in "weather_missing". `load` is the home's own
+    expected consumption (expected_load), None for the components' base load. Returns None if
+    the price of this hour is not known.
 
-    The plan ends at the first hour without a price: horizon counts in whole days, so after a
-    gap every hour would get the name of an earlier day."""
+    horizon counts in whole days from midnight, so there may be no gap: after one, every hour
+    would get the name of an earlier day. An hour that is over gets the price before it (only
+    its place matters now); at an hour to come without a price the plan ends."""
     history, forecast = outlook
     now = pd.Timestamp(datetime.now(UTC)).floor("h")
     expected = pd.date_range(day_slots(market_today(), MARKET_TZ)[0], periods=8 * 24, freq="h")
-    known = history.index.union(pd.DatetimeIndex(forecast["ts"]))
-    gap = expected.difference(known).min()  # NaT if there is none
-    if pd.notna(gap):
-        if gap <= now:
-            return None
-        history, forecast = history[history.index < gap], forecast[forecast["ts"] < gap]
+    missing = expected.difference(history.index.union(pd.DatetimeIndex(forecast["ts"])))
+    if now in missing or history.empty:
+        return None
+    over, to_come = missing[missing < now], missing[missing > now]
+    if len(over):
+        filled = history.reindex(history.index.union(over)).ffill().bfill()
+        history = pd.concat([history, filled[over]]).sort_index()
+    if len(to_come):
+        history = history[history.index < to_come[0]]
+        forecast = forecast[forecast["ts"] < to_come[0]]
     assets, _ = components.site_model(comps)
     weather_missing = week is None or week.empty
     if weather_missing:
@@ -252,19 +263,94 @@ def hours_ahead(outlook, week: pd.DataFrame | None, comps, role: str) -> tuple[d
         history,
         forecast,
         gen,
-        base_kw=assets.cold_store_kw,
+        base_kw=load or assets.cold_store_kw,
         tariff=tariff_for(role, comps),
         tz=MARKET_TZ,
         today=market_today(),
+        battery_kwh=assets.battery_kwh,
+        battery_kw=assets.battery_kw,
     )
     hours["weather_missing"] = weather_missing
     return hours, hours["t"].index(int(now.timestamp()))
 
 
+# ── A home's own measurements ────────────────────────────────────────────────
+
+
+def stamp(slots: pd.DataFrame) -> tuple:
+    """What a kept result based on measurements depends on: new or deleted ones change it."""
+    sums = slots.select_dtypes("number").sum()  # solar, consumption, grid, battery
+    return (len(slots), slots["ts"].max(), *(round(float(x), 3) for x in sums))
+
+
+def has_measured_day(slots: pd.DataFrame) -> bool:
+    """Whether there is a full measured day before today, so real days can be replayed."""
+    return measured.last_full_day(slots, MARKET_TZ, market_today()) is not None
+
+
+def read_measurements(engine: Engine, role: str, today: date) -> pd.DataFrame:
+    """The measurements of the role's site (15-minute slots) of the last years."""
+    end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+    start = end - timedelta(days=365 * MEASURED_YEARS)
+    return db.read_measurements(engine, site_for(role).id, role, start, end)
+
+
+def load_forecast(slots: pd.DataFrame) -> tuple[pd.DataFrame, int] | None:
+    """The home's consumption for the 7 days after its last measured day (kW per hour) and
+    how many days it learned from. None with less than four weeks of measurements."""
+    days = 0 if slots.empty else slots["ts"].dt.tz_convert(MARKET_TZ).dt.date.nunique()
+    if days < load_model.MIN_DAYS + 1:
+        return None
+    try:
+        history = load_model.hourly_load(slots)
+        model = load_model.LoadModel().fit(history)
+        return model.predict(history), len(load_model.daily_matrix(history))
+    except ValueError as err:  # days without a consumption value do not count for the model
+        print(f"offpeak: no consumption forecast: {err}")
+        return None
+
+
+def forecast_reaches_today(slots: pd.DataFrame) -> bool:
+    """The forecast covers 7 days past the last measurement; older than that, it is useless."""
+    last = slots["ts"].max().tz_convert(MARKET_TZ).date()
+    return last + timedelta(days=7) >= market_today()
+
+
+def expected_load(
+    slots: pd.DataFrame, comps, n_days: int, forecast: pd.DataFrame | None
+) -> dict[date, list[float]] | None:
+    """The home's own expected consumption for the `n_days` days from today, per day 24 hourly
+    kW without the devices the plan moves (offpeak/load/measured.py)."""
+    days = [market_today() + timedelta(days=i) for i in range(n_days)]
+    return measured.expected_load(slots, components.site_model(comps)[1], MARKET_TZ, days, forecast)
+
+
+# ── What the plan would have saved ───────────────────────────────────────────
+
+
 def savings_replay(
-    prices: pd.DataFrame, weather: pd.DataFrame, comps, role: str, end: date, n_days: int
+    prices: Callable[[date, date], Prices],
+    archive: Callable[[date, date], pd.DataFrame],
+    comps,
+    role: str,
+    end: date,
+    n_days: int,
+    slots: pd.DataFrame | None = None,
 ) -> list[dict]:
-    """The last `n_days` days up to `end`, each with its real prices and measured weather: what
-    the usual times cost and what the plan would have cost (offpeak/savings.py)."""
+    """Replay the last `n_days` days up to `end` with their real prices: what the usual times
+    cost and what the plan would have cost (offpeak/savings.py).
+
+    With measurements (`slots`) a home's last `n_days` measured days are replayed, with their
+    real consumption, solar power and battery. These can end before `end`, on the last day the
+    home uploaded. Else the site is simulated with the weather that was measured. `prices` and
+    `archive` (that weather) load a range of days; the caller gives its own, which keep them."""
+    tariff = tariff_for(role, comps)
+    if slots is not None:
+        days = [d for d in measured.full_days(slots, MARKET_TZ) if d <= end][-n_days:]
+        if not days:
+            return []
+        loaded, _, _ = prices(days[0], days[-1])
+        return savings.replay_measured(loaded, slots, comps, tariff, MARKET_TZ, days)
     days = [end - timedelta(days=i) for i in reversed(range(n_days))]
-    return savings.replay(prices, weather, comps, tariff_for(role, comps), MARKET_TZ, days)
+    loaded, _, _ = prices(days[0], end)
+    return savings.replay(loaded, archive(days[0], end), comps, tariff, MARKET_TZ, days)

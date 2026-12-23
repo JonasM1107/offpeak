@@ -33,6 +33,13 @@ class Assets:
     cold_store_kw: float = 15.0  # the load that runs around the clock (a home: its base load)
     # how that load varies over the day: 24 factors with a mean of 1, or None for flat
     base_shape: tuple[float, ...] | None = None
+    # what the battery holds at midnight; None = half full. A replay of many days passes on
+    # what the day before left, so that no day starts with free power
+    start_kwh: float | None = None
+
+    @property
+    def first_kwh(self) -> float:
+        return self.battery_kwh / 2 if self.start_kwh is None else self.start_kwh
 
 
 @dataclass(frozen=True)
@@ -51,7 +58,9 @@ Windows = dict[str, int]  # load key -> start hour
 @dataclass(frozen=True)
 class Plan:
     starts: Windows
-    smart_battery: bool  # battery also covers hours above the day's median price
+    # False: the battery covers whatever solar and wind do not, as every solar battery does.
+    # True: it saves its charge for the hours above the day's median price.
+    smart_battery: bool
 
 
 ASSETS = Assets()
@@ -137,6 +146,15 @@ def hourly_inputs(
     return out
 
 
+def base_load(inputs: pd.DataFrame, assets: Assets) -> list[float]:
+    """kW per hour of what always runs: the column base_kw if there is one, else the size and
+    daily shape in `assets`."""
+    if "base_kw" in inputs:
+        return inputs["base_kw"].tolist()
+    shape = assets.base_shape
+    return [assets.cold_store_kw * (shape[h] if shape else 1.0) for h in inputs["hour"]]
+
+
 def simulate(
     inputs: pd.DataFrame,
     plan: Plan,
@@ -145,30 +163,32 @@ def simulate(
 ) -> pd.DataFrame:
     """Run the site through one day. Positive battery_kw charges, positive grid_kw buys.
 
-    The battery always stores surplus own power; with smart_battery it also discharges in
-    hours priced above the day's median. Energy balance every hour:
+    The battery stores surplus own power and gives it back when the site needs more than it
+    makes; with smart_battery only in hours priced above the day's median. An `inputs` column
+    base_kw (a measured or forecast base load, kW per hour) replaces the one in `assets`.
+    Energy balance every hour:
     pv + wind + grid = cold + every flexible load + battery. Each flexible load gets a column
     named after its key, e.g. furnace_kw.
     """
     buy_ct = inputs["import_ct"] if "import_ct" in inputs else inputs["price_ct"]
     sell_ct = inputs["export_ct"] if "export_ct" in inputs else EXPORT_EUR_KWH * 100
     median_price = buy_ct.median()
-    soc_kwh = assets.battery_kwh / 2
+    soc_kwh = assets.first_kwh
+    base_kw = base_load(inputs, assets)
     rows = []
-    for r, buy, sell in zip(
-        inputs.itertuples(), buy_ct, pd.Series(sell_ct, index=inputs.index), strict=True
+    for r, buy, sell, base in zip(
+        inputs.itertuples(), buy_ct, pd.Series(sell_ct, index=inputs.index), base_kw, strict=True
     ):
         running = {
             f.key: f.kw if plan.starts[f.key] <= r.hour < plan.starts[f.key] + f.hours else 0.0
             for f in loads
         }
-        base = assets.cold_store_kw * (assets.base_shape[r.hour] if assets.base_shape else 1.0)
         load = base + sum(running.values())
         gen = r.pv_kw + r.wind_kw
         battery = 0.0
         if gen > load:
             battery = min(gen - load, assets.battery_kw, assets.battery_kwh - soc_kwh)
-        elif plan.smart_battery and buy > median_price:
+        elif not plan.smart_battery or buy > median_price:
             battery = -min(load - gen, assets.battery_kw, soc_kwh)
         soc_kwh += battery
         grid = load - gen + battery
@@ -225,7 +245,7 @@ def day_bill(
 
 
 def usual_plan(loads: tuple[FlexLoad, ...] = FLEX_LOADS) -> Plan:
-    """Every load at the time it usually runs, battery only stores surplus."""
+    """Every load at the time it usually runs; the battery covers what the sun does not."""
     return Plan({f.key: f.usual_start for f in loads}, smart_battery=False)
 
 
@@ -262,8 +282,7 @@ class QuickCost:
         self.sell = pd.Series(sell_ct, index=inputs.index).tolist()
         self.hour = inputs["hour"].tolist()
         self.gen = [p + w for p, w in zip(inputs["pv_kw"], inputs["wind_kw"], strict=True)]
-        shape = assets.base_shape
-        self.base = [assets.cold_store_kw * (shape[h] if shape else 1.0) for h in self.hour]
+        self.base = base_load(inputs, assets)
         if tariff is not None:  # what bill() reads from the price table, read once
             from offpeak.tariffs.engine import slot_hours
             from offpeak.tariffs.model import GROUPS
@@ -279,8 +298,12 @@ class QuickCost:
 
     def grid(self, plan: Plan) -> list[float]:
         """grid_kw per hour, step by step as in simulate()."""
+        return self.run(plan)[0]
+
+    def run(self, plan: Plan) -> tuple[list[float], float]:
+        """grid_kw per hour, and what is left in the battery at midnight (kWh)."""
         a = self.assets
-        soc_kwh = a.battery_kwh / 2
+        soc_kwh = a.first_kwh
         out = []
         for i, h in enumerate(self.hour):
             load = self.base[i] + sum(
@@ -291,14 +314,17 @@ class QuickCost:
             battery = 0.0
             if gen > load:
                 battery = min(gen - load, a.battery_kw, a.battery_kwh - soc_kwh)
-            elif plan.smart_battery and self.buy[i] > self.median:
+            elif not plan.smart_battery or self.buy[i] > self.median:
                 battery = -min(load - gen, a.battery_kw, soc_kwh)
             soc_kwh += battery
             out.append(load - gen + battery)
-        return out
+        return out, soc_kwh
 
     def __call__(self, plan: Plan) -> float:
-        grid = self.grid(plan)
+        return self.euros(self.grid(plan))
+
+    def euros(self, grid: list[float]) -> float:
+        """The day's bill for these grid_kw per hour."""
         if self.tariff is None:  # simulate()'s cost_eur, summed
             return sum(
                 g * (b if g > 0 else s) / 100
@@ -333,11 +359,15 @@ def plan_day(
     tariff: Tariff | None = None,
     assets: Assets = ASSETS,
     loads: tuple[FlexLoad, ...] = FLEX_LOADS,
+    left_ct: float = 0.0,
+    steer_battery: bool = True,
 ) -> Plan:
     """Cheapest plan found: for each load (largest first) try every allowed start.
 
     With a tariff the comparison uses the full bill, so a start time that stacks two
     machines into a new peak pays for it through the demand charge.
+    left_ct: what a kWh left in the battery at midnight is worth (a replay carries it into the
+    next day). steer_battery False: only the loads move, the battery works as it always does.
     """
     usual = usual_plan(loads)
     best = usual
@@ -347,9 +377,10 @@ def plan_day(
     def price(p: Plan) -> float:
         # rounded to a millionth of a cent: two starts that cost the same must stay equal,
         # whatever order the sums were added in, so the earlier start keeps winning
-        return round(quick(p), 8)
+        grid, left_kwh = quick.run(p)
+        return round(quick.euros(grid) - left_kwh * left_ct / 100, 8)
 
-    for smart in (False, True):
+    for smart in (False, True) if steer_battery else (False,):
         starts = dict(usual.starts)
         for f in sorted(loads, key=lambda f: -f.kw):
             options = range(f.earliest, f.latest_end - f.hours + 1)

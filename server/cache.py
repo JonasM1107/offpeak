@@ -15,11 +15,12 @@ now = time.monotonic  # a clock that never jumps; the tests put in their own
 
 
 class Briefly:
-    """Wrap a result in this to have it kept for BRIEF_SECONDS only: it can be shown, but it is
+    """Wrap a result in this to have it kept only briefly: it can be shown, but it is
     incomplete and a better one may be there soon. The caller gets the plain result."""
 
-    def __init__(self, result):
+    def __init__(self, result, seconds: float = BRIEF_SECONDS):
         self.result = result
+        self.seconds = seconds
 
 
 def keep(seconds: float, entries: int = 16):
@@ -51,7 +52,7 @@ def keep(seconds: float, entries: int = 16):
                 except Exception as err:
                     error, lasts = err, FAILURE_SECONDS
                 if isinstance(result, Briefly):
-                    result, lasts = result.result, min(seconds, BRIEF_SECONDS)
+                    result, lasts = result.result, min(seconds, result.seconds)
                 with guard:
                     kept.pop(args, None)  # put it at the end: it is the newest now
                     kept[args] = (now() + lasts, result, error)

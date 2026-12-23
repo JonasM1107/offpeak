@@ -5,7 +5,7 @@ sources are replaced by made-up prices and weather around today."""
 import contextlib
 import json
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -196,12 +196,29 @@ def test_the_open_health_check_does_not_ask_the_database_every_time(monkeypatch)
     assert len(asked) == 1
 
 
+@pytest.mark.parametrize(
+    ("clock", "fresh", "longest"),
+    [
+        ("12:00:00", 300, 21600),  # an ordinary moment
+        ("23:58:00", 120, 0),  # the answer must not outlive the day it calls "today"
+        ("23:59:59", 1, 0),
+        ("24:00:05", 1, 0),  # asked before midnight, answered after it
+    ],
+)
+def test_the_edge_never_keeps_todays_prices_past_midnight(clock, fresh, longest):
+    now = pd.Timestamp("2026-12-23", tz=TZ) + pd.Timedelta(clock)
+    header = api.shared_until_midnight(date(2026, 12, 23), now)
+    assert f"s-maxage={fresh}," in header
+    assert header.endswith(f"stale-if-error={longest}")
+
+
 # ── What the pages get ───────────────────────────────────────────────────────
 
 
 def test_prices_have_two_years_and_the_published_days():
     data = visitor().get("/api/prices").json()
-    assert set(data) == {"prices", "days", "credits"}
+    assert set(data) == {"prices", "days", "today", "credits"}
+    assert data["today"] == str(market_today())  # so the page can tell an answer from yesterday
     assert len(data["prices"]["t"]) == len(data["prices"]["ct"]) > 700 * 24
     today, tomorrow = data["days"]
     assert today["windows"][2]["hours"] == 3
@@ -269,7 +286,7 @@ def test_savings_replay_the_asked_period():
     assert data["days"][-1]["date"] == str(market_today() - timedelta(days=1))
 
 
-@pytest.mark.parametrize("days", ["0", "31", "-30", "100000", "abc", ""])
+@pytest.mark.parametrize("days", ["0", "31", "-30", "365", "100000", "abc", ""])
 def test_savings_refuse_any_other_period(days):
     r = signed_in().get(f"/api/savings?days={days}")
     assert r.status_code == 422
@@ -535,3 +552,151 @@ def test_a_database_that_is_down_is_asked_once_and_the_page_can_say_so(monkeypat
         assert r.json()["site"]["components_from"] == "unavailable", path
     assert signed_in().get("/api/dashboard").json()["site"]["machines_from"] == "unavailable"
     assert len(asked) == 1
+
+
+# ── A home with real measurements ────────────────────────────────────────────
+
+
+def measured_house(days: int, last_day_ago: int = 1) -> pd.DataFrame:
+    """Made-up 15-minute measurements: 0.3 kW all day, a washing machine at 19:00."""
+    last = market_today() - timedelta(days=last_day_ago)
+    slots = day_slots(last - timedelta(days=days - 1), TZ)[0], day_slots(last, TZ)[-1]
+    ts = pd.date_range(*slots, freq="15min")
+    load = [1.3 if h == 19 else 0.3 for h in ts.tz_convert(TZ).hour]
+    still = {"pv_kw": 0.0, "grid_out_kw": 0.0, "battery_in_kw": 0.0, "battery_out_kw": 0.0}
+    return pd.DataFrame({"ts": ts, "load_kw": load, "grid_in_kw": load, "soc_pct": 0.0, **still})
+
+
+@pytest.fixture
+def stored_house(engine, monkeypatch):
+    """Stores measurements for the demo home; the API reads them from the test database."""
+    url = engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "database_url", lambda: url)
+
+    def store(slots):
+        db.save_measurements(engine, 2, "home", slots)
+        return slots
+
+    return store
+
+
+def test_a_measured_home_sees_its_real_days(stored_house):
+    slots = stored_house(measured_house(40, last_day_ago=4))
+    data = signed_in("home").get("/api/savings?days=30").json()
+    assert data["measured"] is True
+    assert len(data["days"]) == 30
+    # the last uploaded day, not yesterday
+    assert data["summary"]["last_day"] == str(slots["ts"].max().tz_convert(TZ).date())
+    washing = [d for d in data["days"][-1]["devices"] if d["usual"].startswith("19:00")]
+    assert washing, "the run at 19:00 was not recognised"
+
+
+def test_a_measured_home_may_ask_for_a_year(stored_house):
+    stored_house(measured_house(40))
+    data = signed_in("home").get("/api/savings?days=365").json()
+    assert data["measured"] is True and len(data["days"]) == 40
+
+
+def test_without_measurements_the_answer_says_it_is_an_example():
+    for role in ("home", "business"):
+        assert signed_in(role).get("/api/savings").json()["measured"] is False
+        assert signed_in(role).get("/api/dashboard").json()["saved_measured"] is False
+
+
+def test_a_business_never_gets_the_homes_measurements(stored_house):
+    stored_house(measured_house(40))
+    assert signed_in("business").get("/api/savings").json()["measured"] is False
+    assert signed_in("business").get("/api/savings?days=365").status_code == 422
+    assert signed_in("business").get("/api/dashboard").json()["saved_measured"] is False
+
+
+def test_the_dashboard_plans_with_the_homes_own_consumption(stored_house, monkeypatch):
+    stored_house(measured_house(40))
+    loads = []
+    real = api.live.hours_ahead
+
+    def seen(outlook, week, comps, role, load=None):
+        loads.append(load)
+        return real(outlook, week, comps, role, load)
+
+    monkeypatch.setattr(api.live, "hours_ahead", seen)
+    data = signed_in("home").get("/api/dashboard").json()
+    assert data["saved_measured"] is True
+    assert signed_in("business").get("/api/dashboard").status_code == 200
+    home, business = loads
+    assert len(home) == 7 and home[market_today()][3] == pytest.approx(0.3, abs=0.1)
+    assert business is None
+
+
+def test_measurements_that_cannot_be_read_leave_the_example_and_say_so(stored_house, monkeypatch):
+    monkeypatch.setattr(db, "read_measurements", down)  # e.g. migration 007 not run yet
+    data = signed_in("home").get("/api/savings").json()
+    assert data["measured"] is False
+    assert data["site"]["measurements_from"] == "unavailable"
+    # not "choose another period": it may well be a home with a year of measurements
+    assert signed_in("home").get("/api/savings?days=365").status_code == 503
+
+
+def test_after_a_short_database_failure_the_real_data_is_back_soon(
+    stored_house, engine, monkeypatch
+):
+    """Neither the missing measurements nor the simple outlook made meanwhile are kept long."""
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    stored_house(measured_house(40))
+    after = day_slots(market_today() + timedelta(days=1), TZ)[-1] + timedelta(minutes=15)
+    ts = pd.date_range(after, periods=48, freq="h")
+    day = ts.tz_convert(TZ).date
+    ours = pd.DataFrame({"ts": ts, "day": day, "lead": 1, "p10": 1.0, "p50": 42.0, "p90": 50.0})
+    db.save_outlook(engine, ours, after - timedelta(hours=1))
+    with monkeypatch.context() as broken:
+        broken.setattr(db, "ping", down)
+        assert signed_in("home").get("/api/savings").json()["measured"] is False
+        assert signed_in("home").get("/api/outlook").json()["forecast"]["p50"][0] != 42
+    clock[0] = 61
+    assert signed_in("home").get("/api/savings").json()["measured"] is True
+    assert signed_in("home").get("/api/outlook").json()["forecast"]["p50"][0] == 42
+
+
+def test_new_measurements_show_soon(stored_house, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    stored_house(measured_house(40, last_day_ago=4))
+    before = signed_in("home").get("/api/savings").json()["summary"]["last_day"]
+    stored_house(measured_house(3))
+    clock[0] = 601
+    assert signed_in("home").get("/api/savings").json()["summary"]["last_day"] > before
+
+
+# ── Both apps ────────────────────────────────────────────────────────────────
+
+
+def streamlit_data():
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent.parent / "app"))
+    import data
+
+    data.st.cache_data.clear()
+    return data
+
+
+@pytest.mark.parametrize("role", ["home", "business"])
+def test_the_streamlit_app_and_the_api_show_the_same_savings(role):
+    data = streamlit_data()
+    yesterday = market_today() - timedelta(days=1)
+    setup = data.setup_key(components.DEFAULTS[role])
+    streamlit = json.loads(json.dumps(data.savings_replay(yesterday, 30, setup)))
+    assert signed_in(role).get("/api/savings").json()["days"] == streamlit
+
+
+def test_both_show_the_same_measured_savings(stored_house):
+    slots = stored_house(measured_house(40))
+    # the API first: the Streamlit app stores the prices it fetched, rounded to cents
+    answer = signed_in("home").get("/api/savings").json()["days"]
+    data = streamlit_data()
+    yesterday = market_today() - timedelta(days=1)
+    setup = data.setup_key(components.DEFAULTS["home"])
+    streamlit = data.savings_replay(yesterday, 30, setup, data._stamp(slots), slots)
+    assert answer == json.loads(json.dumps(streamlit))

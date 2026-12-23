@@ -73,7 +73,7 @@ made by the same functions in `offpeak/`.
 | `/api/outlook` | Price outlook | signed in | never |
 | `/api/weather` | Weather & solar | signed in | never |
 | `/api/dashboard` | Dashboard | signed in | never |
-| `/api/savings?days=30` or `90` | Savings | signed in | never |
+| `/api/savings?days=30` or `90` (`365` with measurements) | Savings | signed in | never |
 
 **Why only prices are open.** Vercel's edge keeps an answer for everybody and does not look at
 cookies. So only what everyone may see can be kept there: the market prices, which are public
@@ -89,7 +89,9 @@ the cookie (phase 2 below).
 
 **Edge caching.** `s-maxage=300, stale-while-revalidate=300, stale-if-error=21600`: fresh for 5
 minutes, then the old answer once more while a new one is fetched, and for up to 6 hours if we
-answer with an error. Tomorrow's prices so appear a few minutes after they are published.
+answer with an error. All of it ends at midnight German time, because the answer has a "today"
+(the page can check its date in `today`). Tomorrow's prices appear a few minutes after they
+are published.
 Behind the edge, `server/cache.py` keeps results in memory for the same times as the
 Streamlit app. To check after a deployment: `curl -I https://<project>.vercel.app/api/prices`
 twice; `x-vercel-cache` goes from `MISS` to `HIT`.
@@ -99,13 +101,13 @@ twice; `x-vercel-cache` goes from `MISS` to `HIT`.
 503 with `{"error": "<sentence for the visitor>"}`; the reason is only in the log. The failure
 is remembered for 30 seconds, so a source that is down is not asked by every visitor. The same
 holds for the database. The site then shows its demo components, and the answer says so:
-`site.components_from` (and `machines_from` on the dashboard) is `unavailable`, and the page
-must tell the visitor that these are not their own numbers.
+`site.components_from` (`measurements_from`, and `machines_from` on the dashboard) is
+`unavailable`, and the page must tell the visitor that these are not their own numbers.
 
 | Status | Meaning |
 |---|---|
 | 401 | not signed in, or the sign-in has expired |
-| 422 | a period other than 30 or 90 days |
+| 422 | a period that is not offered |
 | 503 | prices, weather or past data could not be loaded |
 
 **It only reads.** Data that is missing in the database is fetched from the source and shown, but
@@ -130,10 +132,16 @@ either way, so this matters most for writing (phase 3). Take the address from Su
 - A home's own consumption forecast (a dashboard card made from real measurements) has no
   endpoint yet.
 
-**Known overlap:** `hours_ahead` and `savings_replay` exist in `offpeak/live.py` and, with the
-browser tab's own changes, in `app/data.py`. Pull request 47 changes how savings are counted
-and replays a home's measured days. Once it is merged, `offpeak/live.py` must do the same, or
-the two apps show different savings.
+**One calculation for both apps.** The hours ahead, the savings replay and a home's expected
+consumption are in `offpeak/live.py`; `app/data.py` and `server/api.py` both call them, and
+`tests/test_server_api.py` compares the savings of the two.
+
+**A home with measurements.** `/api/savings` replays its real days: `"measured": true`,
+`days=365` is allowed too, and `summary.first_day` and `last_day` say which days they are (they
+can end before yesterday, on the last day the home uploaded). With `"measured": false` a
+home's numbers are a simulated example, and the page must say so. The dashboard has the same
+as `saved_measured`, and plans with the consumption learned from the measurements. A business
+never gets a home's measurements: they are read only for the role in the signed token.
 
 ## Phase 2: the pages
 
@@ -200,6 +208,8 @@ outage elsewhere breaks a page and no visitor's address is passed on to Google.
 
 1. vercel.com → Add New → Project → import `JonasM1107/offpeak`. Framework preset: FastAPI (or
    "Other"); root directory: the repository root.
+   Jonas has to do this: Vercel only lets the owner of a personal GitHub repository import it,
+   not a collaborator.
 2. Settings → Environment Variables: the same names as `.env.example` (`DATABASE_URL`,
    `OFFPEAK_EDITORS`, `OFFPEAK_PASSWORD_HASH`, `OFFPEAK_AUTH_SECRET`, `ANTHROPIC_API_KEY`).
    Values from the team password manager, never in the repository. `DATABASE_URL` is the

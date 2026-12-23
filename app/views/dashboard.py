@@ -34,6 +34,7 @@ machines, _, _ = data.machines_to_plan()
 saved, saved_state = data.saved_recently(30)
 payload = dashboard.payload(hours, now_index, machines, saved)
 payload["saved_state"] = saved_state
+payload["saved_measured"] = bool(data.measured_replay())
 payload["words"] = roles.words(data.role())  # "machine" or "device", ...
 payload["shift"] = roles.SHIFT[data.role()]  # the Shift & save slider in household or SME sizes
 payload["credits"] = f"{ENERGY_CHARTS_ATTRIBUTION} · {OPEN_METEO_ATTRIBUTION}"

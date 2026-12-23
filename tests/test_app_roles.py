@@ -285,7 +285,9 @@ def test_the_home_portal_offers_household_devices_only():
     assert {"Wallbox", "Home battery", "Household appliance"} <= options
     assert not options & {"Electric furnace", "Cold store", "Wind turbine", "Solar field"}
     names = set(at.dataframe[0].value["Name"])
-    assert {"Washing machine", "Wallbox"} <= names and "Electric furnace" not in names
+    # the real house: no wallbox and no heat pump, unless the owner adds one
+    assert {"Washing machine", "Dryer"} <= names
+    assert not names & {"Electric furnace", "Wallbox", "Heat pump"}
 
 
 def test_a_home_device_is_saved_for_the_home_only(fake_db):

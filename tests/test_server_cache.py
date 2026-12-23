@@ -94,7 +94,7 @@ def test_visitors_at_the_same_moment_share_one_load():
 
 
 def test_an_incomplete_result_is_kept_only_briefly(clock):
-    answers = [Briefly("most of it"), "all of it"]
+    answers = [Briefly("most of it"), Briefly("a bit more", 30), "all of it"]
 
     @keep(3600)
     def load():
@@ -102,4 +102,6 @@ def test_an_incomplete_result_is_kept_only_briefly(clock):
 
     assert (load(), load()) == ("most of it", "most of it")
     clock[0] = 301
+    assert load() == "a bit more"
+    clock[0] = 332
     assert load() == "all of it"

@@ -347,10 +347,7 @@ def hours_ahead() -> tuple[dict, int] | None:
     and the index of the current hour. None if prices are unavailable. Without a weather
     forecast the plan still works on prices alone (no own power counted); the result then
     says so in "weather_missing"."""
-    from offpeak.cockpit import horizon
     from offpeak.markets.energy_charts import PriceSourceError
-    from offpeak.tariffs import tariff_for
-    from offpeak.weather.outlook import generation
 
     try:
         found = price_outlook()
@@ -359,25 +356,8 @@ def hours_ahead() -> tuple[dict, int] | None:
     if not found:
         return None
     week, _, _, _ = weather(days=7)
-    history, forecast = found
-    assets, _ = components.site_model(site_components()[0])
-    weather_missing = week is None or week.empty
-    if weather_missing:  # plan on prices alone, counting no own solar or wind power
-        gen = pd.DataFrame({"ts": pd.DatetimeIndex([], tz="UTC"), "pv_kw": [], "wind_kw": []})
-    else:
-        gen = generation(week, assets.pv_kwp, assets.turbine_kw * assets.turbines)
-    hours = horizon(
-        history,
-        forecast,
-        gen,
-        base_kw=assets.cold_store_kw,
-        tariff=tariff_for(role(), site_components()[0]),
-        tz=MARKET_TZ,
-        today=market_today(),
-    )
-    hours["weather_missing"] = weather_missing
-    now = int(now_utc().floor("h").timestamp())
-    return hours, next((i for i, t in enumerate(hours["t"]) if t >= now), 0)
+    comps = site_components()[0]
+    return live.hours_ahead(found, week, comps, role(), expected_load(comps, 7))
 
 
 def machines_to_plan() -> tuple[list[dict], bool, str]:
@@ -435,26 +415,46 @@ def today_plan(inputs: pd.DataFrame, setup: tuple) -> dict:
     return day
 
 
+def _stamp(slots: pd.DataFrame) -> tuple:
+    return live.stamp(slots)
+
+
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
-def savings_replay(end: date, n_days: int, setup: tuple) -> list[dict]:
+def savings_replay(
+    end: date, n_days: int, setup: tuple, stamp: tuple = (), _slots: pd.DataFrame | None = None
+) -> list[dict]:
     """Replay the last `n_days` days up to `end` with the real prices and measured weather:
-    what the usual times cost and what the plan would have cost. About 0.3 s a day."""
+    what the usual times cost and what the plan would have cost.
+
+    With measurements (`_slots`; `stamp` tells Streamlit when they changed) a home's last
+    `n_days` measured days are replayed instead, with their real consumption, solar power and
+    battery. These can end before `end`, on the last day the home uploaded."""
     from offpeak import savings
-    from offpeak.tariffs import tariff_for
 
     comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
-    start = end - timedelta(days=n_days - 1)
     # The profile comes from the components, not from the sign-in: this also runs in a
     # background thread (saved_recently), which has no browser session to ask.
     profile = comps[0].profile if comps else "business"
-    loaded, _, _ = past_prices(start, end)
-    past = archive_weather(start, end, profile)
-    assets, _ = components.site_model(comps)
-    days = [start + timedelta(days=i) for i in range(n_days)]
-    tariff = tariff_for(profile, comps)
-    out = savings.replay(loaded, past, comps, tariff, MARKET_TZ, days)
-    _REPLAYED[(end, n_days, setup)] = savings.summary(out)
+
+    def archive(first: date, last: date) -> pd.DataFrame:
+        return archive_weather(first, last, profile)
+
+    out = live.savings_replay(past_prices, archive, comps, profile, end, n_days, _slots)
+    key = (end, n_days, setup) if _slots is None else (end, n_days, setup, stamp)
+    if out or _slots is None:
+        _REPLAYED[key] = savings.summary(out)
     return out
+
+
+def measured_replay() -> tuple:
+    """The extra arguments of savings_replay for a home with at least one full measured day,
+    else none (the simulated example is shown then)."""
+    from offpeak.load import measured
+
+    slots, _ = measurements()
+    if slots.empty or measured.last_full_day(slots, MARKET_TZ, market_today()) is None:
+        return ()
+    return (_stamp(slots), slots)
 
 
 def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
@@ -462,7 +462,8 @@ def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
     replay runs in the background, so the dashboard never waits for it) or "failed" (past
     prices or weather could not be loaded; tried again after RETRY_AFTER)."""
     end = market_today() - timedelta(days=1)
-    key = (end, n_days, setup_key(site_components()[0]))
+    call = (end, n_days, setup_key(site_components()[0]), *measured_replay())
+    key = call[:4]  # without the measurements themselves
     if key in _REPLAYED:
         return _REPLAYED[key], "ready"
     failed = _FAILED.get(key)
@@ -475,7 +476,7 @@ def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
 
     def work():
         try:
-            savings_replay(*key)
+            savings_replay(*call)
         except Exception as err:  # shown as "not available right now" on the dashboard
             print(f"offpeak: background savings replay failed: {err}")
             _FAILED[key] = datetime.now(UTC)
@@ -491,7 +492,6 @@ def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
 # Stored in site_measurements with the role's profile and site (offpeak/db.py), so they
 # never reach a business's models. Without a database they live in this tab only.
 MEASURED_KEY = "measurements_{}"
-MEASURED_YEARS = 4  # how far back the pages read
 
 
 def _measured_session() -> pd.DataFrame | None:
@@ -521,10 +521,7 @@ def measurements() -> tuple[pd.DataFrame, str]:
 
 @st.cache_data(ttl=600, show_spinner=False, max_entries=4)
 def _read_measured(site_id: int, profile: str, today: date) -> pd.DataFrame:
-    end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-    return db.read_measurements(
-        engine(), site_id, profile, end - timedelta(days=365 * MEASURED_YEARS), end
-    )
+    return live.read_measurements(engine(), profile, today)
 
 
 def save_measurements(slots: pd.DataFrame) -> str:
@@ -583,6 +580,31 @@ def measured_scene_day(comps, tariff) -> dict | None:
     return out
 
 
+def expected_load(comps, n_days: int) -> dict[date, list[float]] | None:
+    """The home's own expected consumption for the `n_days` days from today, per day 24 hourly
+    kW without the devices the plan moves (offpeak/load/measured.py). None for a business and
+    for a home without measurements: the base load of the components counts then."""
+    slots, _ = measurements()
+    if slots.empty:
+        return None
+    found = load_forecast() if live.forecast_reaches_today(slots) else None
+    return _expected_load(
+        _stamp(slots), setup_key(comps), market_today(), n_days, slots, found[0] if found else None
+    )
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=8)
+def _expected_load(stamp, setup, today, n_days, _slots, _forecast):
+    comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
+    return live.expected_load(_slots, comps, n_days, _forecast)
+
+
+def with_expected_load(inputs: pd.DataFrame, comps) -> pd.DataFrame:
+    """Today's hourly inputs (demo_site.hourly_inputs) with the home's own consumption."""
+    base = expected_load(comps, 1)
+    return inputs if base is None else inputs.assign(base_kw=base[market_today()])
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=2)
 def _load_forecast(newest: pd.Timestamp, n: int, profile: str):
     from offpeak.forecast import load_model
@@ -601,4 +623,8 @@ def load_forecast() -> tuple[pd.DataFrame, int] | None:
     slots, _ = measurements()
     if slots.empty or slots["ts"].dt.tz_convert(MARKET_TZ).dt.date.nunique() < MIN_DAYS + 1:
         return None
-    return _load_forecast(slots["ts"].max(), len(slots), role())
+    try:
+        return _load_forecast(slots["ts"].max(), len(slots), role())
+    except ValueError as err:  # days without a consumption value do not count for the model
+        print(f"offpeak: no consumption forecast: {err}")
+        return None

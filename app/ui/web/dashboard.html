@@ -157,10 +157,11 @@ const next = A.find(a => a.end_t > Date.now() / 1000);
 // reload; on Vercel the page around this view hands it over later (window.showSaved).
 function drawTiles(again) {
 const S = D.saved;
+const fmtDay = s => new Date(s + 'T12:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 document.getElementById('tiles').innerHTML = [
   tile('Your plan saves this week', eur(0), `${A.length} ${W.machine} runs at their best time`, 'hero', 'c-week'),
   tile('That is per month', eur(0), 'if every week looks like this one', '', 'c-month'),
-  S ? tile('Saved in the last 30 days', eur(0), `${nf(S.share_pct, 0)} % of the bill, replayed with real prices`, '', 'c-saved')
+  S ? tile(D.saved_measured && S.last_day ? `Saved in ${S.days} measured days` : 'Saved in the last 30 days', eur(0), D.saved_measured && S.last_day ? `up to ${fmtDay(S.last_day)}, on top of solar and battery` : `${nf(S.share_pct, 0)} % of the bill, on top of solar and battery`, '', 'c-saved')
     : D.saved_state === 'failed'
       ? tile('Saved in the last 30 days', '–', 'past prices or weather are not available right now', 'wait')
       : tile('Saved in the last 30 days', '<span class="shimmer"></span>', D.saved_follows ? 'being calculated' : 'being calculated, reload in a minute', 'wait'),
