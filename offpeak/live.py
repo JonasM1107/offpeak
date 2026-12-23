@@ -237,17 +237,22 @@ def hours_ahead(
     expected consumption (expected_load), None for the components' base load. Returns None if
     the price of this hour is not known.
 
-    The plan ends at the first hour without a price: horizon counts in whole days, so after a
-    gap every hour would get the name of an earlier day."""
+    horizon counts in whole days from midnight, so there may be no gap: after one, every hour
+    would get the name of an earlier day. An hour that is over gets the price before it (only
+    its place matters now); at an hour to come without a price the plan ends."""
     history, forecast = outlook
     now = pd.Timestamp(datetime.now(UTC)).floor("h")
     expected = pd.date_range(day_slots(market_today(), MARKET_TZ)[0], periods=8 * 24, freq="h")
-    known = history.index.union(pd.DatetimeIndex(forecast["ts"]))
-    gap = expected.difference(known).min()  # NaT if there is none
-    if pd.notna(gap):
-        if gap <= now:
-            return None
-        history, forecast = history[history.index < gap], forecast[forecast["ts"] < gap]
+    missing = expected.difference(history.index.union(pd.DatetimeIndex(forecast["ts"])))
+    if now in missing or history.empty:
+        return None
+    over, to_come = missing[missing < now], missing[missing > now]
+    if len(over):
+        filled = history.reindex(history.index.union(over)).ffill().bfill()
+        history = pd.concat([history, filled[over]]).sort_index()
+    if len(to_come):
+        history = history[history.index < to_come[0]]
+        forecast = forecast[forecast["ts"] < to_come[0]]
     assets, _ = components.site_model(comps)
     weather_missing = week is None or week.empty
     if weather_missing:

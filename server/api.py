@@ -30,10 +30,10 @@ from offpeak.config import (
 )
 from offpeak.forecast.outlook import page_payload
 from offpeak.sites import DEMO_CITY, site_for
-from offpeak.timeutils import market_today
+from offpeak.timeutils import day_slots, market_today
 from offpeak.weather import open_meteo
 from offpeak.weather.outlook import daily_outlook, generation, view_payload
-from server.cache import Briefly, keep
+from server.cache import BRIEF_SECONDS, FAILURE_SECONDS, Briefly, keep
 from server.session import Role
 
 # A visitor is waiting: one quick retry and at most 8 s per answer (like app/data.py)
@@ -41,11 +41,6 @@ http.retries = 1
 http.timeout_s = 8
 ARCHIVE_TIMEOUT_S = 15  # up to 90 days of hourly weather in one answer
 
-# The edge keeps an answer 5 minutes (s-maxage), then hands out the old one while it fetches a
-# new one (stale-while-revalidate), and for 6 hours if we answer with an error
-# (stale-if-error). Browsers always ask again (max-age=0). Tomorrow's prices so show up a few
-# minutes after they are published.
-SHARED = "public, max-age=0, s-maxage=300, stale-while-revalidate=300, stale-if-error=21600"
 OWN = "private, no-store"
 
 PERIODS = (30, 90)  # days the Savings page offers
@@ -72,6 +67,23 @@ def _plain(value):
 
 def answer(payload: dict, cache: str) -> JSONResponse:
     return JSONResponse(_plain(payload), headers={"Cache-Control": cache})
+
+
+def shared_until_midnight(today: date, now: pd.Timestamp) -> str:
+    """How long the edge may keep an open answer. Fresh for 5 minutes (s-maxage), then it hands
+    out the old one while it fetches a new one (stale-while-revalidate), and for up to 6 hours
+    if we answer with an error (stale-if-error). Browsers always ask again (max-age=0).
+    Tomorrow's prices so show up a few minutes after they are published. All of it ends at
+    midnight German time: what the answer calls "today" is then yesterday. today is the date the
+    answer was made for, which can already be over if it took a while."""
+    midnight = day_slots(today + timedelta(days=1), MARKET_TZ)[0]
+    left = max(1, int((midnight - now).total_seconds()))
+    fresh = min(300, left)
+    return (
+        f"public, max-age=0, s-maxage={fresh}, "
+        f"stale-while-revalidate={min(300, left - fresh)}, "
+        f"stale-if-error={min(21600, left - fresh)}"
+    )
 
 
 def unavailable(message: str, err: Exception | None = None) -> HTTPException:
@@ -102,6 +114,16 @@ def engine():
         return None
 
 
+def _database_down() -> bool:
+    return bool(db.database_url()) and engine() is None
+
+
+def _for_now(result) -> Briefly:
+    """A stand-in for something better: kept 5 minutes, or half a minute if it is only there
+    because the database is down."""
+    return Briefly(result, FAILURE_SECONDS if _database_down() else BRIEF_SECONDS)
+
+
 # ── Loading, kept in memory ──────────────────────────────────────────────────
 # The same times as in app/data.py. Dates are arguments, so a new day is loaded at midnight.
 
@@ -127,7 +149,12 @@ def past_prices(start: date, end: date) -> live.Prices:
 
 @keep(900)
 def _price_outlook(today: date, published_until: pd.Timestamp | None):
-    return live.price_outlook(engine(), today, prices)
+    found = live.price_outlook(engine(), today, prices)
+    # only the outlook stored by the forecast job says when it was made; without it this is the
+    # quick one, and with a database the better one should be back soon
+    if db.database_url() and (found is None or "made_at" not in found[1]):
+        return _for_now(found)
+    return found
 
 
 def price_outlook(today: date):
@@ -145,7 +172,9 @@ def price_drivers(start: date, end: date) -> pd.DataFrame:
     found = live.price_drivers(engine(), start, end, store=False, timeout=http.timeout_s)
     if found is None:
         raise LookupError("no weather for the outlook")
-    return found
+    # stored rows that end too early are what is left when the source is down
+    enough = found.index.max() >= pd.Timestamp(end, tz="UTC") - timedelta(days=1)
+    return found if enough else _for_now(found)
 
 
 @keep(600)
@@ -172,17 +201,24 @@ def archive_weather(role: str, start: date, end: date) -> pd.DataFrame:
 
 
 @keep(600)
-def measurements(role: str, today: date) -> pd.DataFrame:
-    """The home's own measurements; an empty table for a business, without any, or if they
-    cannot be read. Then the savings are a simulated example, and the answer says so."""
-    eng = engine()
-    if role != "home" or eng is None:
-        return pd.DataFrame()
+def _measurements(role: str, today: date) -> pd.DataFrame:
+    return live.read_measurements(engine(), role, today)
+
+
+def measurements(role: str, today: date) -> tuple[pd.DataFrame, str]:
+    """The home's own measurements and where they come from: 'database', 'none' (a business, or
+    nothing uploaded) or 'unavailable' (they cannot be read right now). Without any the savings
+    are a simulated example, and the answer says so."""
+    if role != "home" or not db.database_url():
+        return pd.DataFrame(), "none"
+    if engine() is None:
+        return pd.DataFrame(), "unavailable"
     try:
-        return live.read_measurements(eng, role, today)
+        slots = _measurements(role, today)
     except Exception as err:  # e.g. migration 007 not run yet
         print(f"offpeak: cannot read site_measurements: {err!r}")
-        return Briefly(pd.DataFrame())
+        return pd.DataFrame(), "unavailable"
+    return slots, "none" if slots.empty else "database"
 
 
 def _setup(comps) -> tuple:
@@ -213,7 +249,7 @@ def replay(role: str, today: date, n_days: int, setup: tuple, stamp: tuple | Non
         role,
         today - timedelta(days=1),
         n_days,
-        None if stamp is None else measurements(role, today),
+        None if stamp is None else measurements(role, today)[0],
     )
     if not days:
         raise LookupError("no day with full prices and weather")
@@ -222,7 +258,9 @@ def replay(role: str, today: date, n_days: int, setup: tuple, stamp: tuple | Non
 
 @keep(6 * 3600)
 def _expected_load(role: str, today: date, setup: tuple, stamp: tuple) -> dict | None:
-    slots = measurements(role, today)
+    slots, _ = measurements(role, today)
+    if slots.empty:  # gone since the caller looked
+        return Briefly(None)
     found = live.load_forecast(slots) if live.forecast_reaches_today(slots) else None
     return live.expected_load(slots, _components(setup), 7, found[0] if found else None)
 
@@ -230,7 +268,7 @@ def _expected_load(role: str, today: date, setup: tuple, stamp: tuple) -> dict |
 def expected_load(role: str, today: date, comps) -> dict | None:
     """What the home itself will use, hour by hour, learned from its measurements. None without
     any: the base load of its components counts then."""
-    slots = measurements(role, today)
+    slots, _ = measurements(role, today)
     if slots.empty:
         return None
     return _expected_load(role, today, _setup(comps), live.stamp(slots))
@@ -245,7 +283,7 @@ def site_components(role: str) -> tuple[list[components.Component], str]:
 def _said_honestly(source: str) -> str:
     """'unavailable' instead of 'demo' or 'site' if there is a database but it is down: the
     page must be able to say that these are not the visitor's own numbers."""
-    return "unavailable" if db.database_url() and engine() is None else source
+    return "unavailable" if _database_down() else source
 
 
 def forget() -> None:
@@ -259,7 +297,7 @@ def forget() -> None:
         weather_week,
         solar_check,
         archive_weather,
-        measurements,
+        _measurements,
         replay,
         _expected_load,
     ):
@@ -267,13 +305,14 @@ def forget() -> None:
 
 
 def _site(role: str, source: str) -> dict:
-    """The site for the page's header, and where its components come from."""
+    """The site for the page's header, and where its components and measurements come from."""
     here = site_for(role)
     return {
         "name": here.name,
         "city": DEMO_CITY,
         "zone": here.zone,
         "components_from": source,
+        "measurements_from": measurements(role, market_today())[1],
     }
 
 
@@ -299,9 +338,10 @@ def get_prices() -> JSONResponse:
         {
             "prices": hourly_payload(history),
             "days": [day_detail(now), day_detail(tomorrow)],
+            "today": str(today),  # the date of days[0], so a page can notice an old answer
             "credits": ENERGY_CHARTS_ATTRIBUTION,
         },
-        SHARED,
+        shared_until_midnight(today, pd.Timestamp.now(MARKET_TZ)),
     )
 
 
@@ -397,7 +437,7 @@ def get_dashboard(role: Role) -> JSONResponse:
     payload = dashboard.payload(*ahead, machines, None)
     payload |= {
         "saved_state": "running",
-        "saved_measured": live.has_measured_day(measurements(role, today)),
+        "saved_measured": live.has_measured_day(measurements(role, today)[0]),
         "words": roles.words(role),
         "shift": roles.SHIFT[role],
         "site": _site(role, source) | {"machines_from": _said_honestly(machines_source)},
@@ -411,9 +451,11 @@ def get_savings(role: Role, days: str = "30") -> JSONResponse:
     """Savings page: the last 30 or 90 days replayed, day by day, and their totals. A home with
     measurements ("measured") gets its last measured days, also a whole year of them."""
     today = market_today()
-    slots = measurements(role, today)
+    slots, slots_from = measurements(role, today)
     measured = live.has_measured_day(slots)
     periods = MEASURED_PERIODS if measured else PERIODS
+    if days == "365" and slots_from == "unavailable":
+        raise unavailable(NO_REPLAY)
     if days not in {str(p) for p in periods}:
         raise HTTPException(
             422, f"Choose {', '.join(map(str, periods[:-1]))} or {periods[-1]} days."

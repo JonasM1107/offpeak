@@ -198,3 +198,18 @@ def test_the_plan_ends_at_a_gap_instead_of_naming_days_wrongly(outlook):
     assert same_now == now
     assert hours["t"] == whole["t"][: len(history)]
     assert [d["name"] for d in hours["days"]] == [whole["days"][0]["name"]]
+
+
+def test_a_missing_hour_that_is_over_does_not_cost_the_plan():
+    """02:00 today has no price. At 14:00 that no longer matters."""
+    now = pd.Timestamp(datetime.now(UTC)).floor("h")
+    first = day_slots(market_today(), TZ)[0]
+    ts = pd.date_range(first - timedelta(days=1), first + timedelta(days=4), freq="h")
+    forecast = pd.DataFrame({"ts": ts[-48:], "p10": 5.0, "p50": 8.0, "p90": 11.0})
+    whole = pd.Series(10.0, ts[:-48])
+    comps = components.DEFAULTS["business"]
+    expected, index = live.hours_ahead((whole, forecast), None, comps, "business")
+    for missing in ([first], list(ts[(ts >= first) & (ts < now)])):
+        missing = [t for t in missing if t < now]  # right after midnight nothing is over yet
+        hours, current = live.hours_ahead((whole.drop(missing), forecast), None, comps, "business")
+        assert (hours["t"], hours["buy"], current) == (expected["t"], expected["buy"], index)

@@ -90,7 +90,9 @@ sets the cookie yet: that is the sign-in in phase 2, and it must set `HttpOnly`,
 
 **Edge caching.** `s-maxage=300, stale-while-revalidate=300, stale-if-error=21600`: fresh for 5
 minutes, then the old answer once more while a new one is fetched, and for up to 6 hours if we
-answer with an error. Tomorrow's prices so appear a few minutes after they are published.
+answer with an error. All of it ends at midnight German time, because the answer has a "today"
+(the page can check its date in `today`). Tomorrow's prices appear a few minutes after they
+are published.
 Behind the edge, `server/cache.py` keeps results in memory for the same times as the
 Streamlit app. To check after a deployment: `curl -I https://<project>.vercel.app/api/prices`
 twice; `x-vercel-cache` goes from `MISS` to `HIT`.
@@ -100,8 +102,8 @@ twice; `x-vercel-cache` goes from `MISS` to `HIT`.
 503 with `{"error": "<sentence for the visitor>"}`; the reason is only in the log. The failure
 is remembered for 30 seconds, so a source that is down is not asked by every visitor. The same
 holds for the database. The site then shows its demo components, and the answer says so:
-`site.components_from` (and `machines_from` on the dashboard) is `unavailable`, and the page
-must tell the visitor that these are not their own numbers.
+`site.components_from` (`measurements_from`, and `machines_from` on the dashboard) is
+`unavailable`, and the page must tell the visitor that these are not their own numbers.
 
 | Status | Meaning |
 |---|---|

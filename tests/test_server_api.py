@@ -5,7 +5,7 @@ sources are replaced by made-up prices and weather around today."""
 import contextlib
 import json
 import math
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pandas as pd
 import pytest
@@ -196,12 +196,29 @@ def test_the_open_health_check_does_not_ask_the_database_every_time(monkeypatch)
     assert len(asked) == 1
 
 
+@pytest.mark.parametrize(
+    ("clock", "fresh", "longest"),
+    [
+        ("12:00:00", 300, 21600),  # an ordinary moment
+        ("23:58:00", 120, 0),  # the answer must not outlive the day it calls "today"
+        ("23:59:59", 1, 0),
+        ("24:00:05", 1, 0),  # asked before midnight, answered after it
+    ],
+)
+def test_the_edge_never_keeps_todays_prices_past_midnight(clock, fresh, longest):
+    now = pd.Timestamp("2026-12-23", tz=TZ) + pd.Timedelta(clock)
+    header = api.shared_until_midnight(date(2026, 12, 23), now)
+    assert f"s-maxage={fresh}," in header
+    assert header.endswith(f"stale-if-error={longest}")
+
+
 # ── What the pages get ───────────────────────────────────────────────────────
 
 
 def test_prices_have_two_years_and_the_published_days():
     data = visitor().get("/api/prices").json()
-    assert set(data) == {"prices", "days", "credits"}
+    assert set(data) == {"prices", "days", "today", "credits"}
+    assert data["today"] == str(market_today())  # so the page can tell an answer from yesterday
     assert len(data["prices"]["t"]) == len(data["prices"]["ct"]) > 700 * 24
     today, tomorrow = data["days"]
     assert today["windows"][2]["hours"] == 3
@@ -611,10 +628,34 @@ def test_the_dashboard_plans_with_the_homes_own_consumption(stored_house, monkey
     assert business is None
 
 
-def test_measurements_that_cannot_be_read_leave_the_example(stored_house, monkeypatch):
+def test_measurements_that_cannot_be_read_leave_the_example_and_say_so(stored_house, monkeypatch):
     monkeypatch.setattr(db, "read_measurements", down)  # e.g. migration 007 not run yet
-    r = signed_in("home").get("/api/savings")
-    assert r.status_code == 200 and r.json()["measured"] is False
+    data = signed_in("home").get("/api/savings").json()
+    assert data["measured"] is False
+    assert data["site"]["measurements_from"] == "unavailable"
+    # not "choose another period": it may well be a home with a year of measurements
+    assert signed_in("home").get("/api/savings?days=365").status_code == 503
+
+
+def test_after_a_short_database_failure_the_real_data_is_back_soon(
+    stored_house, engine, monkeypatch
+):
+    """Neither the missing measurements nor the simple outlook made meanwhile are kept long."""
+    clock = [0.0]
+    monkeypatch.setattr(cache, "now", lambda: clock[0])
+    stored_house(measured_house(40))
+    after = day_slots(market_today() + timedelta(days=1), TZ)[-1] + timedelta(minutes=15)
+    ts = pd.date_range(after, periods=48, freq="h")
+    day = ts.tz_convert(TZ).date
+    ours = pd.DataFrame({"ts": ts, "day": day, "lead": 1, "p10": 1.0, "p50": 42.0, "p90": 50.0})
+    db.save_outlook(engine, ours, after - timedelta(hours=1))
+    with monkeypatch.context() as broken:
+        broken.setattr(db, "ping", down)
+        assert signed_in("home").get("/api/savings").json()["measured"] is False
+        assert signed_in("home").get("/api/outlook").json()["forecast"]["p50"][0] != 42
+    clock[0] = 61
+    assert signed_in("home").get("/api/savings").json()["measured"] is True
+    assert signed_in("home").get("/api/outlook").json()["forecast"]["p50"][0] == 42
 
 
 def test_new_measurements_show_soon(stored_house, monkeypatch):
