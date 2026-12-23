@@ -347,10 +347,7 @@ def hours_ahead() -> tuple[dict, int] | None:
     and the index of the current hour. None if prices are unavailable. Without a weather
     forecast the plan still works on prices alone (no own power counted); the result then
     says so in "weather_missing"."""
-    from offpeak.cockpit import horizon
     from offpeak.markets.energy_charts import PriceSourceError
-    from offpeak.tariffs import tariff_for
-    from offpeak.weather.outlook import generation
 
     try:
         found = price_outlook()
@@ -359,27 +356,8 @@ def hours_ahead() -> tuple[dict, int] | None:
     if not found:
         return None
     week, _, _, _ = weather(days=7)
-    history, forecast = found
-    assets, _ = components.site_model(site_components()[0])
-    weather_missing = week is None or week.empty
-    if weather_missing:  # plan on prices alone, counting no own solar or wind power
-        gen = pd.DataFrame({"ts": pd.DatetimeIndex([], tz="UTC"), "pv_kw": [], "wind_kw": []})
-    else:
-        gen = generation(week, assets.pv_kwp, assets.turbine_kw * assets.turbines)
-    hours = horizon(
-        history,
-        forecast,
-        gen,
-        base_kw=expected_load(site_components()[0], 7) or assets.cold_store_kw,
-        tariff=tariff_for(role(), site_components()[0]),
-        tz=MARKET_TZ,
-        today=market_today(),
-        battery_kwh=assets.battery_kwh,
-        battery_kw=assets.battery_kw,
-    )
-    hours["weather_missing"] = weather_missing
-    now = int(now_utc().floor("h").timestamp())
-    return hours, next((i for i, t in enumerate(hours["t"]) if t >= now), 0)
+    comps = site_components()[0]
+    return live.hours_ahead(found, week, comps, role(), expected_load(comps, 7))
 
 
 def machines_to_plan() -> tuple[list[dict], bool, str]:
@@ -438,9 +416,7 @@ def today_plan(inputs: pd.DataFrame, setup: tuple) -> dict:
 
 
 def _stamp(slots: pd.DataFrame) -> tuple:
-    """What a kept result based on measurements depends on: new or deleted ones change it."""
-    sums = slots.select_dtypes("number").sum()  # solar, consumption, grid, battery
-    return (len(slots), slots["ts"].max(), *(round(float(x), 3) for x in sums))
+    return live.stamp(slots)
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
@@ -454,30 +430,19 @@ def savings_replay(
     `n_days` measured days are replayed instead, with their real consumption, solar power and
     battery. These can end before `end`, on the last day the home uploaded."""
     from offpeak import savings
-    from offpeak.load import measured
-    from offpeak.tariffs import tariff_for
 
     comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
-    start = end - timedelta(days=n_days - 1)
     # The profile comes from the components, not from the sign-in: this also runs in a
     # background thread (saved_recently), which has no browser session to ask.
     profile = comps[0].profile if comps else "business"
-    if _slots is not None:
-        days = [d for d in measured.full_days(_slots, MARKET_TZ) if d <= end][-n_days:]
-        if not days:
-            return []
-        loaded, _, _ = past_prices(days[0], days[-1])
-        tariff = tariff_for(profile, comps)
-        out = savings.replay_measured(loaded, _slots, comps, tariff, MARKET_TZ, days)
-        _REPLAYED[(end, n_days, setup, stamp)] = savings.summary(out)
-        return out
-    loaded, _, _ = past_prices(start, end)
-    past = archive_weather(start, end, profile)
-    assets, _ = components.site_model(comps)
-    days = [start + timedelta(days=i) for i in range(n_days)]
-    tariff = tariff_for(profile, comps)
-    out = savings.replay(loaded, past, comps, tariff, MARKET_TZ, days)
-    _REPLAYED[(end, n_days, setup)] = savings.summary(out)
+
+    def archive(first: date, last: date) -> pd.DataFrame:
+        return archive_weather(first, last, profile)
+
+    out = live.savings_replay(past_prices, archive, comps, profile, end, n_days, _slots)
+    key = (end, n_days, setup) if _slots is None else (end, n_days, setup, stamp)
+    if out or _slots is None:
+        _REPLAYED[key] = savings.summary(out)
     return out
 
 
@@ -527,7 +492,6 @@ def saved_recently(n_days: int = 30) -> tuple[dict | None, str]:
 # Stored in site_measurements with the role's profile and site (offpeak/db.py), so they
 # never reach a business's models. Without a database they live in this tab only.
 MEASURED_KEY = "measurements_{}"
-MEASURED_YEARS = 4  # how far back the pages read
 
 
 def _measured_session() -> pd.DataFrame | None:
@@ -557,10 +521,7 @@ def measurements() -> tuple[pd.DataFrame, str]:
 
 @st.cache_data(ttl=600, show_spinner=False, max_entries=4)
 def _read_measured(site_id: int, profile: str, today: date) -> pd.DataFrame:
-    end = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
-    return db.read_measurements(
-        engine(), site_id, profile, end - timedelta(days=365 * MEASURED_YEARS), end
-    )
+    return live.read_measurements(engine(), profile, today)
 
 
 def save_measurements(slots: pd.DataFrame) -> str:
@@ -626,24 +587,16 @@ def expected_load(comps, n_days: int) -> dict[date, list[float]] | None:
     slots, _ = measurements()
     if slots.empty:
         return None
-    today = market_today()
-    # the forecast reaches 7 days past the last measurement; older than that, do not train it
-    reaches = slots["ts"].max().tz_convert(MARKET_TZ).date() + timedelta(days=7) >= today
-    found = load_forecast() if reaches else None
+    found = load_forecast() if live.forecast_reaches_today(slots) else None
     return _expected_load(
-        _stamp(slots), setup_key(comps), today, n_days, slots, found[0] if found else None
+        _stamp(slots), setup_key(comps), market_today(), n_days, slots, found[0] if found else None
     )
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False, max_entries=8)
 def _expected_load(stamp, setup, today, n_days, _slots, _forecast):
-    from offpeak.load import measured
-
     comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
-    days = [today + timedelta(days=i) for i in range(n_days)]
-    return measured.expected_load(
-        _slots, components.site_model(comps)[1], MARKET_TZ, days, _forecast
-    )
+    return live.expected_load(_slots, comps, n_days, _forecast)
 
 
 def with_expected_load(inputs: pd.DataFrame, comps) -> pd.DataFrame:

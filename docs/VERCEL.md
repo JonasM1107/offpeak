@@ -73,7 +73,7 @@ made by the same functions in `offpeak/`.
 | `/api/outlook` | Price outlook | signed in | never |
 | `/api/weather` | Weather & solar | signed in | never |
 | `/api/dashboard` | Dashboard | signed in | never |
-| `/api/savings?days=30` or `90` | Savings | signed in | never |
+| `/api/savings?days=30` or `90` (`365` with measurements) | Savings | signed in | never |
 
 **Why only prices are open.** Vercel's edge keeps an answer for everybody and does not look at
 cookies. So only what everyone may see can be kept there: the market prices, which are public
@@ -106,7 +106,7 @@ must tell the visitor that these are not their own numbers.
 | Status | Meaning |
 |---|---|
 | 401 | not signed in, or the sign-in has expired |
-| 422 | a period other than 30 or 90 days |
+| 422 | a period that is not offered |
 | 503 | prices, weather or past data could not be loaded |
 
 **It only reads.** Data that is missing in the database is fetched from the source and shown, but
@@ -131,10 +131,16 @@ either way, so this matters most for writing (phase 3). Take the address from Su
 - A home's own consumption forecast (a dashboard card made from real measurements) has no
   endpoint yet.
 
-**Known overlap:** `hours_ahead` and `savings_replay` exist in `offpeak/live.py` and, with the
-browser tab's own changes, in `app/data.py`. Pull request 47 changes how savings are counted
-and replays a home's measured days. Once it is merged, `offpeak/live.py` must do the same, or
-the two apps show different savings.
+**One calculation for both apps.** The hours ahead, the savings replay and a home's expected
+consumption are in `offpeak/live.py`; `app/data.py` and `server/api.py` both call them, and
+`tests/test_server_api.py` compares the savings of the two.
+
+**A home with measurements.** `/api/savings` replays its real days: `"measured": true`,
+`days=365` is allowed too, and `summary.first_day` and `last_day` say which days they are (they
+can end before yesterday, on the last day the home uploaded). With `"measured": false` a
+home's numbers are a simulated example, and the page must say so. The dashboard has the same
+as `saved_measured`, and plans with the consumption learned from the measurements. A business
+never gets a home's measurements: they are read only for the role in the signed token.
 
 ## Setting up the Vercel project (once)
 

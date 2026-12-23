@@ -49,6 +49,7 @@ SHARED = "public, max-age=0, s-maxage=300, stale-while-revalidate=300, stale-if-
 OWN = "private, no-store"
 
 PERIODS = (30, 90)  # days the Savings page offers
+MEASURED_PERIODS = (30, 90, 365)  # and a home with measurements
 
 NO_PRICES = "Prices could not be loaded right now. Please try again in a few minutes."
 NO_WEATHER = "The weather forecast is not available right now. Please try again later."
@@ -170,18 +171,69 @@ def archive_weather(role: str, start: date, end: date) -> pd.DataFrame:
     return found
 
 
+@keep(600)
+def measurements(role: str, today: date) -> pd.DataFrame:
+    """The home's own measurements; an empty table for a business, without any, or if they
+    cannot be read. Then the savings are a simulated example, and the answer says so."""
+    eng = engine()
+    if role != "home" or eng is None:
+        return pd.DataFrame()
+    try:
+        return live.read_measurements(eng, role, today)
+    except Exception as err:  # e.g. migration 007 not run yet
+        print(f"offpeak: cannot read site_measurements: {err!r}")
+        return Briefly(pd.DataFrame())
+
+
+def _setup(comps) -> tuple:
+    """The components in a form that can be compared, for results that depend on them."""
+    return tuple((c.id, c.kind, c.name, tuple(sorted(c.params.items())), c.profile) for c in comps)
+
+
+def _components(setup: tuple) -> list[components.Component]:
+    return [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
+
+
 @keep(12 * 3600)
-def replay(role: str, end: date, n_days: int, setup: tuple) -> list[dict]:
-    """The savings replay. `setup` is the site's components in a form that can be compared: a
-    changed site is replayed again. Raises if no day could be replayed, so that it is tried
-    again soon."""
-    comps = [components.Component(i, k, n, dict(p), prof) for i, k, n, p, prof in setup]
-    start = end - timedelta(days=n_days - 1)
-    past, _, _ = past_prices(start, end)
-    days = live.savings_replay(past, archive_weather(role, start, end), comps, role, end, n_days)
+def replay(role: str, today: date, n_days: int, setup: tuple, stamp: tuple | None) -> list[dict]:
+    """The savings replay up to yesterday. A changed site (`setup`) or new measurements
+    (`stamp`, None for a simulated site) are replayed again. Raises if no day could be
+    replayed, so that it is tried again soon."""
+    complete = []
+
+    def past(start: date, end: date) -> live.Prices:
+        found = past_prices(start, end)
+        complete.append(covers_days(found[0], start, end, MARKET_TZ))
+        return found
+
+    days = live.savings_replay(
+        past,
+        lambda start, end: archive_weather(role, start, end),
+        _components(setup),
+        role,
+        today - timedelta(days=1),
+        n_days,
+        None if stamp is None else measurements(role, today),
+    )
     if not days:
         raise LookupError("no day with full prices and weather")
-    return days if covers_days(past, start, end, MARKET_TZ) else Briefly(days)
+    return days if all(complete) else Briefly(days)
+
+
+@keep(6 * 3600)
+def _expected_load(role: str, today: date, setup: tuple, stamp: tuple) -> dict | None:
+    slots = measurements(role, today)
+    found = live.load_forecast(slots) if live.forecast_reaches_today(slots) else None
+    return live.expected_load(slots, _components(setup), 7, found[0] if found else None)
+
+
+def expected_load(role: str, today: date, comps) -> dict | None:
+    """What the home itself will use, hour by hour, learned from its measurements. None without
+    any: the base load of its components counts then."""
+    slots = measurements(role, today)
+    if slots.empty:
+        return None
+    return _expected_load(role, today, _setup(comps), live.stamp(slots))
 
 
 def site_components(role: str) -> tuple[list[components.Component], str]:
@@ -207,7 +259,9 @@ def forget() -> None:
         weather_week,
         solar_check,
         archive_weather,
+        measurements,
         replay,
+        _expected_load,
     ):
         kept.clear()
 
@@ -332,13 +386,18 @@ def get_dashboard(role: Role) -> JSONResponse:
         print(f"offpeak: dashboard without weather: {err!r}")
         week = None
     comps, source = site_components(role)
-    ahead = live.hours_ahead(found, week, comps, role) if found else None
+    ahead = (
+        live.hours_ahead(found, week, comps, role, expected_load(role, today, comps))
+        if found
+        else None
+    )
     if ahead is None:
         raise unavailable(NO_PRICES)
     machines, machines_source = live.saved_machines(engine(), role, comps)
     payload = dashboard.payload(*ahead, machines, None)
     payload |= {
         "saved_state": "running",
+        "saved_measured": live.has_measured_day(measurements(role, today)),
         "words": roles.words(role),
         "shift": roles.SHIFT[role],
         "site": _site(role, source) | {"machines_from": _said_honestly(machines_source)},
@@ -349,19 +408,27 @@ def get_dashboard(role: Role) -> JSONResponse:
 
 @router.get("/savings")
 def get_savings(role: Role, days: str = "30") -> JSONResponse:
-    """Savings page: the last 30 or 90 days replayed, day by day, and their totals."""
-    if days not in {str(p) for p in PERIODS}:
-        raise HTTPException(422, "Choose 30 or 90 days.")
+    """Savings page: the last 30 or 90 days replayed, day by day, and their totals. A home with
+    measurements ("measured") gets its last measured days, also a whole year of them."""
+    today = market_today()
+    slots = measurements(role, today)
+    measured = live.has_measured_day(slots)
+    periods = MEASURED_PERIODS if measured else PERIODS
+    if days not in {str(p) for p in periods}:
+        raise HTTPException(
+            422, f"Choose {', '.join(map(str, periods[:-1]))} or {periods[-1]} days."
+        )
     comps, source = site_components(role)
-    about = {"words": roles.words(role), "site": _site(role, source)}
+    about = {"words": roles.words(role), "site": _site(role, source), "measured": measured}
     if not components.site_model(comps)[1]:  # nothing whose start can move
         return answer(
             about | {"days": [], "summary": savings.summary([]), "nothing_to_plan": True},
             OWN,
         )
-    setup = tuple((c.id, c.kind, c.name, tuple(sorted(c.params.items())), c.profile) for c in comps)
     try:
-        replayed = replay(role, market_today() - timedelta(days=1), int(days), setup)
+        replayed = replay(
+            role, today, int(days), _setup(comps), live.stamp(slots) if measured else None
+        )
     except Exception as err:
         raise unavailable(NO_REPLAY, err) from err
     return answer(
