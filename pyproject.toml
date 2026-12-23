@@ -6,15 +6,14 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.8.0",
+    "fastapi>=0.168.4",
     "pandas>=3.1.1",
-    "plotly>=7.1.0",
     "psycopg[binary]>=3.3.8",
     "pvlib>=0.16.1",
     "python-dotenv>=1.2.4",
     "requests>=2.34.2",
     "scikit-learn>=1.9.1",
     "sqlalchemy>=2.1.8",
-    "streamlit>=1.67.0",
 ]
 
 [tool.uv]
@@ -40,7 +39,21 @@ known-third-party = ["data"]
 "app/ui/components.py" = ["E501"]  # the CSS block reads better on one line per rule
 
 [dependency-groups]
+# The Streamlit app (app/). Kept out of the main dependencies so the Vercel API (server/)
+# installs only what it needs: Streamlit and its libraries alone are about 350 MB, and a
+# Python function on Vercel may be 500 MB in total. Install it with: uv sync --group streamlit
+streamlit = [
+    "plotly>=7.1.0",
+    "streamlit>=1.67.0",
+]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
     "ruff>=0.17.4",
+    "uvicorn>=0.54.0",
 ]
+
+[tool.vercel]
+# The API Vercel runs (server/main.py). Said here, because Vercel would otherwise take
+# app/main.py, which is the Streamlit app.
+entrypoint = "server.main:app"

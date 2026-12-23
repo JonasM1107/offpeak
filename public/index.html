@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>offpeak</title>
+<!-- Phase 0 of the move to Vercel (docs/VERCEL.md): a placeholder that checks the API. The
+     landing page and the app pages replace it in phase 2. Static: no data, no outside scripts. -->
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #F6F5F2;
+    font-family: Inter, system-ui, sans-serif; color: #1C1B19; }
+  .card { background: #fff; border: 1px solid #ECE9E4; border-radius: 20px; padding: 28px 32px; max-width: 420px; }
+  .logo { font-size: 28px; font-weight: 700; letter-spacing: -.03em; } .logo span { color: #FF5F00; }
+  p { color: #77726A; line-height: 1.5; }
+  #status b { color: #1C1B19; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo"><span>off</span>peak</div>
+  <p>The new offpeak is being built here. Until then the app runs at
+    <a href="https://offpeak.streamlit.app">offpeak.streamlit.app</a>.</p>
+  <p id="status">Checking the API…</p>
+</div>
+<script>
+  fetch('/api/health')
+    .then(r => r.ok ? r.json() : Promise.reject(r.status))
+    .then(h => { document.getElementById('status').innerHTML = `API: <b>running</b> · database: <b>${h.database}</b>`; })
+    .catch(() => { document.getElementById('status').textContent = 'The API is not reachable right now.'; });
+</script>
+</body>
+</html>
