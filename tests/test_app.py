@@ -1,39 +1,25 @@
-import json
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import requests
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from offpeak import auth, db
 from offpeak.markets import energy_charts
-from offpeak.weather import open_meteo, price_drivers
 
 APP = Path(__file__).parent.parent / "app" / "main.py"
 FIXTURES = Path(__file__).parent / "fixtures"
+REAL_FETCH = energy_charts.fetch_day_ahead  # kept, because saved_sources replaces it
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
-    """The pages normally call the APIs; in tests they get the saved responses instead,
-    and never touch a database, even if a .env with DATABASE_URL exists."""
+def offline(monkeypatch, saved_sources):
+    """The pages normally call the APIs; in tests they get the saved responses instead
+    (saved_sources in conftest.py), and never touch a database, even if a .env with
+    DATABASE_URL exists."""
     monkeypatch.setattr(db, "database_url", lambda: None)
-    prices = energy_charts.parse_prices(json.loads((FIXTURES / "prices_sample.json").read_text()))
-    weather = open_meteo.parse_weather(json.loads((FIXTURES / "weather_sample.json").read_text()))
-    monkeypatch.setattr(energy_charts, "fetch_day_ahead", lambda zone, start, end: prices)
-    monkeypatch.setattr(open_meteo, "fetch_weather", lambda site, days=7, timeout=None: weather)
-    check = open_meteo.parse_solar_check(
-        json.loads((FIXTURES / "weather_previous_runs.json").read_text()),
-        json.loads((FIXTURES / "weather_satellite.json").read_text()),
-    )
-    monkeypatch.setattr(open_meteo, "fetch_solar_check", lambda site, past_days=7: check)
-    archive = open_meteo.parse_archive(json.loads((FIXTURES / "weather_archive.json").read_text()))
-    monkeypatch.setattr(open_meteo, "fetch_archive", lambda site, start, end: archive)
-
-    def no_drivers(start, end):  # the price outlook then runs without weather, as offline
-        raise price_drivers.DriverSourceError("offline in tests")
-
-    monkeypatch.setattr(price_drivers, "fetch_drivers", no_drivers)
     # the app is behind a login: tests sign in as a test editor (see signed_in_app)
     monkeypatch.setenv("OFFPEAK_EDITORS", "test@example.com")
     monkeypatch.setenv("OFFPEAK_PASSWORD_HASH", auth.hash_password("pw", salt="s"))
@@ -72,6 +58,27 @@ def test_other_pages_load(page):
     at = signed_in_app().run()
     at.switch_page(page).run()
     assert not at.exception
+
+
+@pytest.mark.parametrize(
+    "page",
+    ["views/dashboard.py", "views/site.py", "views/analytics.py", "views/outlook.py"]
+    + ["views/cockpit.py", "views/savings.py", "views/components.py"],
+)
+def test_pages_load_while_energy_charts_does_not_answer(page, monkeypatch):
+    """No database and no answer from Energy-Charts: every page that uses prices still opens."""
+
+    def no_answer(*args, **kwargs):
+        raise requests.Timeout("no answer in time")
+
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", REAL_FETCH)
+    monkeypatch.setattr(energy_charts.http, "get", no_answer)
+    st.cache_data.clear()  # prices kept from an earlier test would hide the outage
+    at = signed_in_app()
+    at.switch_page(page).run()
+    assert not at.exception
+    if page in ("views/analytics.py", "views/outlook.py"):  # nothing to show without prices
+        assert any("could not be loaded right now" in i.value for i in at.info)
 
 
 @pytest.mark.parametrize(

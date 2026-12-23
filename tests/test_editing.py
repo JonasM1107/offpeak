@@ -13,8 +13,8 @@ SECRET = "test-secret"
 
 
 @pytest.fixture
-def fake_db(monkeypatch):
-    """A pretend database that records writes; nothing real is touched."""
+def fake_db(monkeypatch, saved_sources):
+    """A pretend database that records writes; nothing real is touched, no API is called."""
     saved = []
     monkeypatch.setattr(db, "database_url", lambda: "postgresql://fake")
     monkeypatch.setattr(db, "get_engine", lambda url: object())

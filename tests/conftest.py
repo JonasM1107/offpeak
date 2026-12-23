@@ -27,6 +27,31 @@ def fresh_server_counters():
 
 
 @pytest.fixture
+def saved_sources(monkeypatch):
+    """Prices and weather come from the saved responses in fixtures/, so a page opened in a
+    test never calls a real API: the test then does not depend on whether a source is up."""
+    from offpeak.markets import energy_charts
+    from offpeak.weather import open_meteo, price_drivers
+
+    prices = energy_charts.parse_prices(json.loads((FIXTURES / "prices_sample.json").read_text()))
+    weather = open_meteo.parse_weather(json.loads((FIXTURES / "weather_sample.json").read_text()))
+    monkeypatch.setattr(energy_charts, "fetch_day_ahead", lambda zone, start, end: prices)
+    monkeypatch.setattr(open_meteo, "fetch_weather", lambda site, days=7, timeout=None: weather)
+    check = open_meteo.parse_solar_check(
+        json.loads((FIXTURES / "weather_previous_runs.json").read_text()),
+        json.loads((FIXTURES / "weather_satellite.json").read_text()),
+    )
+    monkeypatch.setattr(open_meteo, "fetch_solar_check", lambda site, past_days=7: check)
+    archive = open_meteo.parse_archive(json.loads((FIXTURES / "weather_archive.json").read_text()))
+    monkeypatch.setattr(open_meteo, "fetch_archive", lambda site, start, end: archive)
+
+    def no_drivers(start, end):  # the price outlook then runs without weather, as offline
+        raise price_drivers.DriverSourceError("offline in tests")
+
+    monkeypatch.setattr(price_drivers, "fetch_drivers", no_drivers)
+
+
+@pytest.fixture
 def engine():
     """A clean test database. Needs TEST_DATABASE_URL (CI starts a Postgres for this);
     without it the database tests are skipped."""

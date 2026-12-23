@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+import requests
 
 from offpeak.markets import energy_charts
 from offpeak.markets.energy_charts import PriceSourceError, fetch_day_ahead, parse_prices
@@ -64,6 +65,32 @@ def test_not_yet_published_returns_empty_table(monkeypatch):
 
 def test_server_error_raises(monkeypatch):
     monkeypatch.setattr(energy_charts.http, "get", Mock(return_value=fake_response(500, text="x")))
+    with pytest.raises(PriceSourceError):
+        fetch_day_ahead("DE-LU", date(2026, 11, 13), date(2026, 11, 13))
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        requests.Timeout("no answer in time"),
+        requests.ConnectionError("no connection"),
+        requests.exceptions.ChunkedEncodingError("connection lost during the answer"),
+    ],
+)
+def test_no_answer_raises_price_source_error(monkeypatch, failure):
+    """The pages catch only PriceSourceError, so every kind of outage must become one."""
+    monkeypatch.setattr(energy_charts.http, "get", Mock(side_effect=failure))
+    with pytest.raises(PriceSourceError) as raised:
+        fetch_day_ahead("DE-LU", date(2026, 11, 13), date(2026, 11, 13))
+    assert raised.value.__cause__ is failure  # the real reason stays in the logs
+
+
+def test_an_answer_that_is_not_json_raises_price_source_error(monkeypatch):
+    # e.g. a maintenance page: status 200, but HTML instead of prices
+    page = requests.Response()
+    page.status_code = 200
+    page._content = b"<html>Maintenance</html>"
+    monkeypatch.setattr(energy_charts.http, "get", Mock(return_value=page))
     with pytest.raises(PriceSourceError):
         fetch_day_ahead("DE-LU", date(2026, 11, 13), date(2026, 11, 13))
 
